@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { NETWORK_ERROR, SophiaApi, SophiaApiError, SophiaClient, readConfig } from './client.js';
+import { describeError } from './errors.js';
+import { IMPORT_NAMESPACE, importId, uuidv5 } from './ids.js';
+import { Sophia, ToolInputError } from './sophia.js';
+import { registerTools } from './tools.js';
+
+const TOKEN = `sph_${'a'.repeat(43)}`;
+const U1 = '11111111-1111-4111-8111-111111111111';
+const U2 = '22222222-2222-4222-8222-222222222222';
+const P1 = '33333333-3333-4333-8333-333333333333';
+const P2 = '44444444-4444-4444-8444-444444444444';
+const F1 = '55555555-5555-4555-8555-555555555555';
+
+describe('Configuration', () => {
+  it('accepts the URL with or without /api and derives the web URL', () => {
+    const a = readConfig({ SOPHIA_API_URL: 'https://x.example.com/sophia/api/', SOPHIA_TOKEN: TOKEN });
+    assert.equal(a.config?.apiUrl, 'https://x.example.com/sophia/api');
+    assert.equal(a.config?.webUrl, 'https://x.example.com/sophia');
+    const b = readConfig({ SOPHIA_API_URL: 'http://localhost:4100', SOPHIA_TOKEN: TOKEN });
+    assert.equal(b.config?.apiUrl, 'http://localhost:4100/api');
+    assert.equal(b.config?.webUrl, 'http://localhost:4100/sophia');
+    const c = readConfig({ SOPHIA_API_URL: 'http://localhost:4100', SOPHIA_TOKEN: TOKEN, SOPHIA_WEB_URL: 'https://w.test/wiki/' });
+    assert.equal(c.config?.webUrl, 'https://w.test/wiki');
+  });
+
+  it('explains what is missing and never echoes the token', () => {
+    const result = readConfig({ SOPHIA_TOKEN: 'secret' });
+    assert.equal(result.config, null);
+    assert.equal(result.problems.length, 2);
+    assert.match(result.problems.join(' '), /SOPHIA_API_URL is not set/);
+    assert.match(result.problems.join(' '), /start with "sph_"/);
+    assert.ok(!result.problems.join(' ').includes('secret'));
+  });
+
+  it('takes the Atlassian settings all together or not at all', () => {
+    const base = { SOPHIA_API_URL: 'http://localhost/api', SOPHIA_TOKEN: TOKEN };
+    const partial = readConfig({ ...base, ATLASSIAN_EMAIL: 'a@example.test' });
+    assert.equal(partial.config, null);
+    assert.match(partial.problems.join(' '), /go together/);
+    const full = readConfig({
+      ...base,
+      ATLASSIAN_SITE_URL: 'https://example.atlassian.net/wiki',
+      ATLASSIAN_EMAIL: 'a@example.test',
+      ATLASSIAN_API_TOKEN: 'atl-secret',
+    });
+    assert.equal(full.config?.atlassian?.origin, 'https://example.atlassian.net');
+    assert.equal(readConfig(base).config?.atlassian, null);
+    const bad = readConfig({ ...base, SOPHIA_MAX_ATTACHMENT_MB: 'lots' });
+    assert.match(bad.problems.join(' '), /SOPHIA_MAX_ATTACHMENT_MB/);
+  });
+});
+
+describe('Deterministic ids', () => {
+  it('computes RFC 4122 UUIDv5', () => {
+    assert.equal(
+      uuidv5('www.example.com', '6ba7b810-9dad-11d1-80b4-00c04fd430c8'),
+      '2ed6657d-e927-568b-95e1-2665a8aea6a2',
+    );
+  });
+
+  it('gives stable ids per kind and source id', () => {
+    assert.equal(importId('confluence_page', '123'), uuidv5('confluence_page:123', IMPORT_NAMESPACE));
+    assert.equal(importId('confluence_page', '123'), importId('confluence_page', '123'));
+    assert.notEqual(importId('confluence_page', '123'), importId('confluence_attachment', '123'));
+    assert.match(importId('confluence_page', '1'), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
+
+describe('API errors as messages for the AI', () => {
+  it('names the missing scope and says not to retry', () => {
+    const message = describeError(
+      new SophiaApiError(403, 'Missing scope', 'API_TOKEN_SCOPE_MISSING', {}, { required: ['import:write'] }),
+    );
+    assert.match(message, /import:write \(import/);
+    assert.match(message, /Do not retry/);
+    assert.match(message, /global admin/);
+  });
+
+  it('explains a version conflict with the way out', () => {
+    const message = describeError(new SophiaApiError(409, 'stale', 'PAGE_VERSION_CONFLICT'));
+    assert.match(message, /get_page/);
+    assert.match(message, /merge/);
+    assert.match(message, /NEW version/);
+  });
+
+  it('explains why a body was rejected', () => {
+    const scheme = describeError(new SophiaApiError(400, 'bad', 'PAGE_BODY_INVALID', {}, { reason: 'link_scheme' }));
+    assert.match(scheme, /http\(s\), mailto/);
+    const missing = describeError(new SophiaApiError(400, 'bad', 'PAGE_BODY_INVALID', {}, { reason: 'attachment_not_available' }));
+    assert.match(missing, /import_attachment/);
+    const mention = describeError(new SophiaApiError(400, 'bad', 'COMMENT_BODY_INVALID', {}, { reason: 'mention_unknown' }));
+    assert.match(mention, /import_ensure_user/);
+  });
+
+  it('handles tokens, types, ids, network and plain statuses', () => {
+    assert.match(describeError(new SophiaApiError(401, 'x', 'API_TOKEN_INVALID')), /expired, revoked/);
+    assert.match(describeError(new SophiaApiError(403, 'x', 'API_TOKEN_ROUTE_NOT_ALLOWED')), /web app/);
+    assert.match(
+      describeError(new SophiaApiError(400, 'x', 'ATTACHMENT_TYPE_NOT_ALLOWED', {}, { allowed: ['image/png', 'text/csv'] })),
+      /image\/png, text\/csv/,
+    );
+    assert.match(describeError(new SophiaApiError(409, 'x', 'IMPORT_ID_TAKEN')), /another source|different source/);
+    assert.match(describeError(new SophiaApiError(NETWORK_ERROR, 'Could not reach Sophia')), /SOPHIA_API_URL/);
+    assert.match(describeError(new SophiaApiError(404, 'Page not found', 'PAGE_NOT_FOUND')), /Not found \(404\)/);
+    assert.match(describeError(new SophiaApiError(429, 'slow')), /429/);
+    assert.equal(describeError(new ToolInputError('nope')), 'nope');
+    assert.ok(!describeError(new Error(`boom ${'x'}`)).includes('sph_'));
+  });
+});
+
+interface Call {
+  method: string;
+  path: string;
+  query?: Record<string, unknown>;
+  body?: Record<string, unknown>;
+}
+
+const person = (id: string, displayName: string) => ({ id, displayName });
+const page = (extra: Record<string, unknown> = {}) => ({
+  id: P1,
+  space: { id: 's1', key: 'ENG', name: 'Engineering' },
+  parentPageId: null,
+  title: 'Runbook',
+  body: 'Hello',
+  version: 3,
+  createdBy: person(U1, 'Ana Perez'),
+  updatedBy: person(U1, 'Ana Perez'),
+  createdAt: '2026-11-01T10:00:00.000Z',
+  updatedAt: '2026-11-02T10:00:00.000Z',
+  trashedAt: null,
+  breadcrumbs: [{ id: P2, title: 'Home' }],
+  myRole: 'editor',
+  ...extra,
+});
+
+/** Answers like the Sophia API and records every call. */
+class FakeApi implements SophiaApi {
+  calls: Call[] = [];
+  puts: { url: string; headers: Record<string, string>; size: number }[] = [];
+  failWith: SophiaApiError | null = null;
+  pageOverride: Record<string, unknown> = {};
+  spaceCount = 3;
+
+  private record(method: string, path: string, extra: Partial<Call>) {
+    this.calls.push({ method, path, ...extra });
+    if (this.failWith) throw this.failWith;
+  }
+
+  async get(path: string, query?: Record<string, unknown>): Promise<never> {
+    this.record('GET', path, { query });
+    const answer = (value: unknown) => value as never;
+    if (path === '/users/me')
+      return answer({ id: U1, email: 'ana@example.test', firstName: 'Ana', lastName: 'Perez', displayName: 'Ana Perez', role: 'admin' });
+    if (path === '/spaces')
+      return answer(
+        Array.from({ length: this.spaceCount }, (_, i) => ({
+          id: `s${i}`, key: `SP${i}`, name: `Space ${i}`, description: 'd'.repeat(300), archivedAt: null, myRole: 'editor', memberCount: 4,
+        })),
+      );
+    if (path === '/spaces/ENG/tree')
+      return answer([
+        { id: P2, parentPageId: null, title: 'Home', position: 0, updatedAt: '2026-11-01T00:00:00Z' },
+        { id: P1, parentPageId: P2, title: 'Runbook', position: 1, updatedAt: '2026-11-01T00:00:00Z' },
+        { id: F1, parentPageId: P2, title: 'Intro', position: 0, updatedAt: '2026-11-01T00:00:00Z' },
+      ]);
+    if (path === `/pages/${P1}`) return answer(page(this.pageOverride));
+    if (path === `/pages/${P1}/versions`)
+      return answer([
+        { version: 3, title: 'Runbook', author: person(U1, 'Ana Perez'), authoredAt: '2026-11-02T10:00:00Z', current: true },
+        { version: 2, title: 'Old', author: person(U2, 'Bo'), authoredAt: '2026-11-01T10:00:00Z', current: false },
+      ]);
+    if (path === `/pages/${P1}/versions/2`)
+      return answer({ version: 2, title: 'Old', body: 'older text', author: person(U2, 'Bo'), authoredAt: '2026-11-01T10:00:00Z' });
+    if (path === '/search')
+      return answer([{ pageId: P1, title: 'Runbook', space: { key: 'ENG', name: 'Engineering' }, snippet: 'restart the\nserver', updatedAt: '2026-11-02T10:00:00Z' }]);
+    if (path === '/pages/recent')
+      return answer([{ pageId: P1, title: 'Runbook', space: { key: 'ENG', name: 'Engineering' }, updatedAt: '2026-11-02T10:00:00Z' }]);
+    if (path === `/pages/${P1}/comments`)
+      return answer([
+        { id: 'c2', pageId: P1, parentCommentId: 'c1', author: person(U2, 'Bo'), body: 'reply', createdAt: '2026-11-02T11:00:00Z', editedAt: null, deleted: false },
+        { id: 'c1', pageId: P1, parentCommentId: null, author: person(U1, 'Ana Perez'), body: 'first', createdAt: '2026-11-02T10:00:00Z', editedAt: null, deleted: false },
+        { id: 'c3', pageId: P1, parentCommentId: null, author: person(U1, 'Ana Perez'), body: null, createdAt: '2026-11-02T12:00:00Z', editedAt: null, deleted: true },
+      ]);
+    if (path === `/pages/${P1}/attachments`)
+      return answer([{ id: F1, pageId: P1, fileName: 'diagram [v2].png', contentType: 'image/png', sizeBytes: 2048, status: 'ready', uploadedBy: person(U1, 'Ana'), createdAt: '2026-11-02T10:00:00Z' }]);
+    if (path === '/import/users')
+      return answer([
+        { id: U1, email: 'ana@example.test', displayName: 'Ana Perez', deactivated: false },
+        { id: U2, email: 'bo@example.test', displayName: 'Bo', deactivated: true },
+      ]);
+    if (path === '/import/map') return answer([{ sourceId: '100', entityId: P1 }]);
+    if (path.startsWith('/import/pages/') && path.endsWith('/check')) return answer({ missingAttachments: [F1] });
+    throw new Error(`Unexpected GET ${path}`);
+  }
+
+  async post(path: string, body: Record<string, unknown>): Promise<never> {
+    this.record('POST', path, { body });
+    const answer = (value: unknown) => value as never;
+    if (path === '/spaces/ENG/pages') return answer(page({ version: 1, title: body.title }));
+    if (path === `/pages/${P1}/comments`) return answer({ id: 'c9', createdAt: '2026-11-03T10:00:00Z' });
+    if (path === `/pages/${P1}/attachments`)
+      return answer({
+        attachment: { id: F1, pageId: P1, fileName: body.fileName, contentType: body.contentType, sizeBytes: body.sizeBytes, status: 'pending' },
+        upload: { url: 'https://storage.test/put/abc', method: 'PUT', headers: { 'Content-Type': String(body.contentType), 'x-amz-meta': 'k' } },
+      });
+    if (path === `/attachments/${F1}/complete`)
+      return answer({ id: F1, pageId: P1, fileName: 'x.png', contentType: 'image/png', sizeBytes: 3, status: 'ready' });
+    if (path === '/import/users') return answer({ user: { id: U2, email: body.email, displayName: 'Bo', deactivated: body.deactivated }, created: true });
+    if (path === '/import/spaces') return answer({ space: { id: 's9', key: body.key, name: body.name }, created: false });
+    if (path === '/import/spaces/ENG/pages') return answer({ page: { id: body.id, version: (body.versions as unknown[]).length }, created: true });
+    if (path === `/import/pages/${P1}/versions`) return answer({ page: { id: P1, version: 7 } });
+    if (path === `/import/pages/${P1}/comments`) return answer({ comment: { id: 'ic1' }, created: true });
+    throw new Error(`Unexpected POST ${path}`);
+  }
+
+  async put(path: string, body: Record<string, unknown>): Promise<never> {
+    this.record('PUT', path, { body });
+    if (path === `/pages/${P1}`) return page({ version: Number(body.version) + 1, title: body.title, body: body.body }) as never;
+    if (path.startsWith('/import/spaces/ENG/members/')) return { created: true } as never;
+    throw new Error(`Unexpected PUT ${path}`);
+  }
+
+  async putFile(url: string, body: Uint8Array, headers: Record<string, string>): Promise<void> {
+    this.puts.push({ url, headers, size: body.length });
+  }
+
+  writes() {
+    return this.calls.filter((call) => call.method !== 'GET');
+  }
+}
+
+describe('Tools, through an MCP client, with a fake API', () => {
+  let api: FakeApi;
+  let client: Client;
+  let folder = '';
+
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    const content = result.content as { type: string; text: string }[];
+    return { text: content.map((c) => c.text).join('\n'), isError: result.isError === true };
+  }
+
+  before(async () => {
+    const { mkdtemp, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    folder = await mkdtemp(join(tmpdir(), 'sophia-mcp-test-'));
+    await writeFile(join(folder, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+    api = new FakeApi();
+    const server = new McpServer({ name: 'sophia', version: 'test' });
+    registerTools(server, new Sophia(api, 'https://w.test/sophia'), { maxFileBytes: 1024 * 1024, atlassian: null });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  });
+
+  beforeEach(() => {
+    api.calls = [];
+    api.puts = [];
+    api.failWith = null;
+    api.pageOverride = {};
+    api.spaceCount = 3;
+  });
+
+  after(() => client.close());
+
+  it('registers every tool of the contract with a description', async () => {
+    const { tools } = await client.listTools();
+    const names = tools.map((tool) => tool.name).sort();
+    assert.deepEqual(names, [
+      'add_comment', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
+      'import_check_page', 'import_comment', 'import_create_space', 'import_ensure_user', 'import_find_users',
+      'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'list_attachments', 'list_comments',
+      'list_spaces', 'recent_pages', 'search_pages', 'update_page', 'upload_attachment', 'whoami',
+    ]);
+    for (const tool of tools) assert.ok((tool.description ?? '').length > 40, tool.name);
+    const text = (name: string) => tools.find((t) => t.name === name)?.description ?? '';
+    for (const name of ['create_page', 'update_page', 'get_page', 'import_page']) {
+      assert.match(text(name), /\[!INFO\]/);
+      assert.match(text(name), /attachment:<uuid>/);
+      assert.match(text(name), /user:<uuid>/);
+      assert.match(text(name), /Raw HTML is NOT rendered/);
+    }
+    assert.match(text('import_comment'), /flattens threads to ONE level/);
+  });
+
+  it('whoami, list_spaces, search and recent answer in short lines', async () => {
+    assert.match((await call('whoami')).text, /Ana Perez <ana@example.test> · global role: admin/);
+    const spaces = await call('list_spaces', { archived: 'all', search: 'sp' });
+    assert.match(spaces.text, /^SP0 · Space 0 · your role: editor · 4 members — d+…/);
+    assert.deepEqual(api.calls[1].query, { search: 'sp', archived: 'all' });
+    const search = await call('search_pages', { query: 'restart', space_key: 'ENG', limit: 5 });
+    assert.equal(search.text, `Runbook · ENG · ${P1} · 2026-11-02 10:00 — restart the server`);
+    assert.deepEqual(api.calls[2].query, { q: 'restart', spaceKey: 'ENG', limit: 5 });
+    assert.match((await call('recent_pages')).text, /Runbook · ENG/);
+    assert.equal(api.calls[3].query?.limit, 10);
+  });
+
+  it('shows the page tree in sidebar order and a subtree', async () => {
+    const tree = await call('get_page_tree', { space_key: 'ENG' });
+    assert.equal(tree.text, `3 pages in ENG:\n- Home (${P2})\n  - Intro (${F1})\n  - Runbook (${P1})`);
+    const sub = await call('get_page_tree', { space_key: 'ENG', root_page_id: P1 });
+    assert.match(sub.text, /^3 pages in ENG:\n- Runbook/);
+  });
+
+  it('get_page returns the body, version and links; an older version and history on request', async () => {
+    const result = await call('get_page', { page_id: P1 });
+    assert.match(result.text, /Version: 3/);
+    assert.match(result.text, new RegExp(`URL: https://w\\.test/sophia/spaces/ENG/pages/${P1}`));
+    assert.match(result.text, new RegExp(`Link inside bodies: /sophia/spaces/ENG/pages/${P1}`));
+    assert.match(result.text, /Path: Home > Runbook/);
+    assert.match(result.text, /--- body ---\nHello$/);
+    const old = await call('get_page', { page_id: P1, version: 2, history: true });
+    assert.match(old.text, /OLD VERSION 2 of 3/);
+    assert.match(old.text, /v2 · 2026-11-01 10:00 · Bo · Old/);
+    assert.match(old.text, /older text$/);
+  });
+
+  it('cuts a long body and says how to continue and not to save it', async () => {
+    api.pageOverride = { body: 'x'.repeat(2500) };
+    const cut = await call('get_page', { page_id: P1, max_chars: 1000 });
+    assert.match(cut.text, /characters 0–1000 of 2500; CUT: call get_page again with offset=1000/);
+    assert.match(cut.text, /do not save this partial text/);
+    const rest = await call('get_page', { page_id: P1, offset: 1000, max_chars: 5000 });
+    assert.match(rest.text, /characters 1000–2500 of 2500 ---/);
+    assert.ok(!/CUT/.test(rest.text));
+  });
+
+  it('caps long lists with a notice', async () => {
+    api.spaceCount = 400;
+    const spaces = await call('list_spaces');
+    assert.ok(spaces.text.length < 20_200);
+    assert.match(spaces.text, /output cut at 20000 characters/);
+  });
+
+  it('create_page sends the contract body and returns id, version and url', async () => {
+    const result = await call('create_page', { space_key: 'ENG', title: ' New ', body: '# Hi', parent_page_id: P2 });
+    assert.deepEqual(api.writes()[0], {
+      method: 'POST',
+      path: '/spaces/ENG/pages',
+      body: { title: 'New', body: '# Hi', parentPageId: P2 },
+    });
+    assert.match(result.text, /^Created New \(/);
+    assert.match(result.text, /version 1/);
+  });
+
+  it('update_page sends the version, keeps what is omitted and explains a 409', async () => {
+    await call('update_page', { page_id: P1, version: 3, body: 'new body' });
+    assert.deepEqual(api.writes()[0].body, { title: 'Runbook', body: 'new body', version: 3 });
+    api.calls = [];
+    await call('update_page', { page_id: P1, version: 3, title: 'T2', body: 'b' });
+    assert.deepEqual(api.calls.map((c) => c.method), ['PUT']);
+    const none = await call('update_page', { page_id: P1, version: 3 });
+    assert.equal(none.isError, true);
+    api.failWith = new SophiaApiError(409, 'stale', 'PAGE_VERSION_CONFLICT');
+    const conflict = await call('update_page', { page_id: P1, version: 2, title: 'a', body: 'b' });
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.text, /read the page again with get_page, merge/);
+  });
+
+  it('comments: lists threads and adds a reply', async () => {
+    const list = await call('list_comments', { page_id: P1 });
+    assert.equal(
+      list.text,
+      '- [2026-11-02 10:00] c1 Ana Perez: first\n  ↳ - [2026-11-02 11:00] c2 Bo: reply\n- [2026-11-02 12:00] c3 (deleted comment)',
+    );
+    await call('add_comment', { page_id: P1, body: 'thanks', parent_comment_id: 'c1'.padEnd(36, '0').replace(/^c1/, '66666666-6666-4666-8666-66666666') });
+    assert.equal(api.writes().length, 0, 'an invalid parent id is rejected before any call');
+    const parent = '66666666-6666-4666-8666-666666666666';
+    const added = await call('add_comment', { page_id: P1, body: 'thanks', parent_comment_id: parent });
+    assert.deepEqual(api.writes()[0].body, { body: 'thanks', parentCommentId: parent });
+    assert.match(added.text, /Comment added \(c9\).*as a reply/);
+  });
+
+  it('list_attachments gives the token to paste', async () => {
+    const result = await call('list_attachments', { page_id: P1 });
+    assert.equal(result.text, `diagram [v2].png · image/png · 2 KB · ![diagram v2.png](attachment:${F1})`);
+  });
+
+  it('upload_attachment reserves, PUTs with the signed headers, completes and returns the token', async () => {
+    const { join } = await import('node:path');
+    const result = await call('upload_attachment', { page_id: P1, path: join(folder, 'shot.png') });
+    assert.deepEqual(
+      api.writes().map((c) => [c.path, c.body]),
+      [
+        [`/pages/${P1}/attachments`, { fileName: 'shot.png', contentType: 'image/png', sizeBytes: 7 }],
+        [`/attachments/${F1}/complete`, {}],
+      ],
+    );
+    assert.deepEqual(api.puts, [
+      { url: 'https://storage.test/put/abc', headers: { 'Content-Type': 'image/png', 'x-amz-meta': 'k' }, size: 7 },
+    ]);
+    assert.match(result.text, new RegExp(`!\\[shot\\.png\\]\\(attachment:${F1}\\)`));
+    const missing = await call('upload_attachment', { page_id: P1, path: join(folder, 'nope.png') });
+    assert.match(missing.text, /File not found/);
+  });
+
+  it('import_ids computes ids with no API call', async () => {
+    const result = await call('import_ids', { type: 'confluence_page', source_ids: ['100', '200'], space_key: 'ENG' });
+    assert.equal(api.calls.length, 0);
+    assert.match(result.text.split('\n')[0], new RegExp(`^100 → ${importId('confluence_page', '100')} · /sophia/spaces/ENG/pages/`));
+    const file = await call('import_ids', { type: 'confluence_attachment', source_ids: ['9'], file_name: 'a (1).png' });
+    assert.match(file.text, new RegExp(`!\\[a 1\\.png\\]\\(attachment:${importId('confluence_attachment', '9')}\\)`));
+  });
+
+  it('import users and spaces send the contract shapes', async () => {
+    const found = await call('import_find_users', { search: 'a' });
+    assert.deepEqual(api.calls[0].query, { search: 'a' });
+    assert.match(found.text, /Bo · bo@example\.test · deactivated/);
+    const user = await call('import_ensure_user', { email: 'bo@example.test', first_name: 'Bo', last_name: 'Li', deactivated: true });
+    assert.deepEqual(api.writes()[0].body, { email: 'bo@example.test', firstName: 'Bo', lastName: 'Li', displayName: undefined, deactivated: true });
+    assert.match(user.text, /^Created: /);
+    const space = await call('import_create_space', { source_id: 'ENGX', key: 'ENG', name: 'Eng', created_by_user_id: U1 });
+    assert.deepEqual(api.writes()[1].body, { sourceId: 'ENGX', key: 'ENG', name: 'Eng', description: undefined, createdByUserId: U1, createdAt: undefined });
+    assert.match(space.text, /^Already imported \(unchanged\) space ENG/);
+    const member = await call('import_add_member', { space_key: 'ENG', user_id: U2, role: 'editor' });
+    assert.deepEqual(api.writes()[2], { method: 'PUT', path: `/import/spaces/ENG/members/${U2}`, body: { role: 'editor' } });
+    assert.match(member.text, /Added as editor/);
+  });
+
+  it('import_page defaults the id from the Confluence id and sends the full history', async () => {
+    const result = await call('import_page', {
+      space_key: 'ENG',
+      source_id: '100',
+      parent_page_id: P2,
+      position: 2,
+      created_by_user_id: U1,
+      created_at: '2020-01-01T00:00:00.000Z',
+      versions: [
+        { title: 'v1', body: 'one', author_user_id: U1, authored_at: '2020-01-01T00:00:00.000Z' },
+        { title: 'v2', body: 'two', author_user_id: U2, authored_at: '2020-02-01T00:00:00.000Z' },
+      ],
+      trashed: { at: '2021-01-01T00:00:00.000Z', by_user_id: U2 },
+    });
+    const body = api.writes()[0].body as Record<string, unknown>;
+    assert.equal(body.id, importId('confluence_page', '100'));
+    assert.equal(body.sourceId, '100');
+    assert.equal(body.parentPageId, P2);
+    assert.deepEqual(body.trashed, { at: '2021-01-01T00:00:00.000Z', byUserId: U2 });
+    assert.deepEqual((body.versions as unknown[])[1], { title: 'v2', body: 'two', authorUserId: U2, authoredAt: '2020-02-01T00:00:00.000Z' });
+    assert.match(result.text, new RegExp(`^Created page ${importId('confluence_page', '100')} · version 2 · link inside bodies: /sophia/spaces/ENG/pages/`));
+    const bad = await call('import_page', {
+      space_key: 'ENG', source_id: '1', created_by_user_id: U1, created_at: 'yesterday', versions: [],
+    });
+    assert.equal(bad.isError, true);
+  });
+
+  it('import_page_versions, import_comment, import_lookup and import_check_page', async () => {
+    const more = await call('import_page_versions', {
+      page_id: P1,
+      versions: [{ title: 't', body: 'b', author_user_id: U1, authored_at: '2021-01-01T00:00:00Z' }],
+    });
+    assert.deepEqual(api.writes()[0].body, { versions: [{ title: 't', body: 'b', authorUserId: U1, authoredAt: '2021-01-01T00:00:00Z' }] });
+    assert.match(more.text, /Page now at .* version 7/);
+    const comment = await call('import_comment', {
+      page_id: P1, source_id: 'c-1', body: 'hi', author_user_id: U2, created_at: '2021-01-01T00:00:00Z', edited_at: '2021-01-02T00:00:00Z',
+    });
+    assert.deepEqual(api.writes()[1].body, {
+      sourceId: 'c-1', parentCommentId: undefined, body: 'hi', authorUserId: U2, createdAt: '2021-01-01T00:00:00Z', editedAt: '2021-01-02T00:00:00Z',
+    });
+    assert.match(comment.text, /Created comment ic1/);
+    const lookup = await call('import_lookup', { source_ids: ['100', '101'] });
+    assert.deepEqual(api.calls.at(-1)?.query, { type: 'confluence_page', sourceIds: ['100', '101'] });
+    assert.equal(lookup.text, `100 → ${P1}\nNot imported: 101`);
+    const check = await call('import_check_page', { page_id: P1 });
+    assert.match(check.text, new RegExp(`1 referenced file\\(s\\) not ready.*\\n${F1}`));
+  });
+
+  it('turns API failures into sentences, never leaking the token', async () => {
+    api.failWith = new SophiaApiError(403, 'x', 'API_TOKEN_SCOPE_MISSING', {}, { required: ['pages:write'] });
+    const denied = await call('create_page', { space_key: 'ENG', title: 'T' });
+    assert.equal(denied.isError, true);
+    assert.match(denied.text, /pages:write \(create and edit pages\)/);
+    api.failWith = new SophiaApiError(403, 'forbidden', 'API_TOKEN_SCOPE_MISSING', {}, { required: 'import:write' });
+    assert.match((await call('import_find_users')).text, /import:write/);
+    assert.ok(!denied.text.includes(TOKEN));
+  });
+});
+
+describe('Client', () => {
+  it('keeps the code, details and issues the API sends, and sends the bearer token', async () => {
+    const realFetch = globalThis.fetch;
+    let seen: Headers | undefined;
+    globalThis.fetch = async (_url, init) => {
+      seen = new Headers(init?.headers);
+      return new Response(
+        JSON.stringify({
+          statusCode: 403,
+          code: 'API_TOKEN_SCOPE_MISSING',
+          message: 'Missing scope',
+          details: { required: ['import:write'] },
+          issues: [{ path: ['title'], message: 'Required' }],
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+    try {
+      const api = new SophiaClient(
+        { apiUrl: 'http://sophia.test/api', token: TOKEN, webUrl: 'http://sophia.test/sophia', maxFileBytes: 1, atlassian: null },
+        'test',
+      );
+      const error = await api.get('/import/users', { search: 'a b' }).catch((e: unknown) => e);
+      assert.ok(error instanceof SophiaApiError);
+      assert.equal(error.code, 'API_TOKEN_SCOPE_MISSING');
+      assert.deepEqual(error.details.required, ['import:write']);
+      assert.deepEqual(error.issues, ['title: Required']);
+      assert.equal(seen?.get('authorization'), `Bearer ${TOKEN}`);
+      assert.ok(!describeError(error).includes(TOKEN));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
