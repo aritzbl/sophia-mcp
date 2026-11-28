@@ -1,0 +1,347 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { uploadLocalFile } from './attachments.js';
+import type { SophiaConfig } from './client.js';
+import {
+  limitSchema,
+  MARKDOWN_GUIDE,
+  pageIdSchema,
+  READ,
+  run,
+  runRaw,
+  spaceKeySchema,
+  WRITE,
+} from './common.js';
+import {
+  attachmentLine,
+  commentLines,
+  recentLine,
+  searchLine,
+  spaceLine,
+  treeLines,
+  truncate,
+  versionLine,
+  when,
+} from './format.js';
+import { registerImportTools } from './import-tools.js';
+import { pagePath, Sophia, ToolInputError } from './sophia.js';
+import type { Page } from './sophia.js';
+
+const DEFAULT_BODY_CHARS = 30_000;
+const MAX_BODY_CHARS = 100_000;
+
+/** The settings the tools need besides the API. */
+export type ToolConfig = Pick<SophiaConfig, 'maxFileBytes' | 'atlassian'>;
+
+/** "Title (id) · KEY · version N · link", as every write answers. */
+function pageSummary(sophia: Sophia, page: Page): string {
+  return `${page.title} (${page.id}) · space ${page.space.key} · version ${page.version}\nURL: ${sophia.pageUrl(page.space.key, page.id)}\nLink inside bodies: ${pagePath(page.space.key, page.id)}`;
+}
+
+export function registerTools(server: McpServer, sophia: Sophia, config: ToolConfig): void {
+  // ---- Read ----
+
+  server.registerTool(
+    'whoami',
+    {
+      title: 'Who am I',
+      description:
+        'Show the person this token acts as (name, email, global role). Use it to check the connection; every write is made as this person and limited by their role.',
+      annotations: READ,
+    },
+    () =>
+      run(async () => {
+        const me = await sophia.me();
+        return `${me.displayName || `${me.firstName} ${me.lastName}`} <${me.email}> · global role: ${me.role} · id: ${me.id}`;
+      }),
+  );
+
+  server.registerTool(
+    'list_spaces',
+    {
+      title: 'List spaces',
+      description:
+        'List the spaces you can see, with their key (used by the other tools), your role in each (viewer < editor < admin) and member count. Archived spaces are read-only and only listed when asked.',
+      inputSchema: {
+        search: z.string().trim().max(200).optional().describe('Text in the name or key.'),
+        archived: z
+          .enum(['false', 'true', 'all'])
+          .default('false')
+          .describe('"false" (default): active spaces; "true": only archived; "all": both.'),
+      },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const spaces = await sophia.spaces(input.search, input.archived);
+        if (spaces.length === 0) return 'No spaces match.';
+        return spaces.map(spaceLine).join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'get_page_tree',
+    {
+      title: 'Get the page tree of a space',
+      description:
+        'The live page tree of a space as an indented list of "title (page id)", in sidebar order. Pass root_page_id to see only one subtree. Use the ids with get_page.',
+      inputSchema: {
+        space_key: spaceKeySchema,
+        root_page_id: z.uuid().optional().describe('Show only this page and its descendants.'),
+      },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const nodes = await sophia.tree(input.space_key);
+        const lines = treeLines(nodes, input.root_page_id);
+        if (lines.length === 0) {
+          return input.root_page_id
+            ? 'That page is not in this space tree (it may be in the trash).'
+            : `${input.space_key} has no pages yet.`;
+        }
+        return `${nodes.length} pages in ${input.space_key}:\n${lines.join('\n')}`;
+      }),
+  );
+
+  server.registerTool(
+    'get_page',
+    {
+      title: 'Get a page',
+      description:
+        'Read a page: title, version, URL, breadcrumbs and the body as Sophia Markdown (exact text, to edit and send back with update_page). Long bodies are cut at max_chars: continue with offset, and never save a cut body. With version, reads that older version; with history, lists all versions. ' +
+        MARKDOWN_GUIDE,
+      inputSchema: {
+        page_id: pageIdSchema,
+        version: z.number().int().min(1).optional().describe('An older version to read instead of the current one.'),
+        history: z.boolean().default(false).describe('Also list every version (number, date, author, title).'),
+        offset: z.number().int().min(0).default(0).describe('Start of the body slice, in characters.'),
+        max_chars: z
+          .number()
+          .int()
+          .min(1000)
+          .max(MAX_BODY_CHARS)
+          .default(DEFAULT_BODY_CHARS)
+          .describe('Longest body slice returned.'),
+      },
+      annotations: READ,
+    },
+    (input) =>
+      runRaw(async () => {
+        const [page, old, versions] = await Promise.all([
+          sophia.page(input.page_id),
+          input.version ? sophia.version(input.page_id, input.version) : Promise.resolve(null),
+          input.history ? sophia.versions(input.page_id) : Promise.resolve(null),
+        ]);
+        const body = old ? old.body : page.body;
+        const end = Math.min(body.length, input.offset + input.max_chars);
+        const slice = body.slice(input.offset, end);
+        const lines = [
+          `${old ? old.title : page.title} (${page.id})`,
+          old
+            ? `OLD VERSION ${old.version} of ${page.version} · by ${old.author.displayName} · ${when(old.authoredAt)} UTC`
+            : `Version: ${page.version} · updated ${when(page.updatedAt)} UTC by ${page.updatedBy.displayName} · created ${when(page.createdAt)} by ${page.createdBy.displayName}`,
+          `Space: ${page.space.key} (${page.space.name}) · your role: ${page.myRole ?? 'admin of all'}${page.trashedAt ? ' · IN THE TRASH' : ''}`,
+          `URL: ${sophia.pageUrl(page.space.key, page.id)}`,
+          `Link inside bodies: ${pagePath(page.space.key, page.id)}`,
+          `Path: ${[...page.breadcrumbs.map((b) => b.title), page.title].join(' > ')}`,
+        ];
+        if (versions) lines.push('', `History (${versions.length}):`, ...versions.map(versionLine));
+        lines.push('');
+        if (body.length === 0) {
+          lines.push('(empty body)');
+        } else if (end < body.length || input.offset > 0) {
+          lines.push(
+            `--- body, characters ${input.offset}–${end} of ${body.length}${end < body.length ? `; CUT: call get_page again with offset=${end} for the rest, and do not save this partial text` : ''} ---`,
+            slice,
+          );
+        } else {
+          lines.push('--- body ---', slice);
+        }
+        return lines.join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'search_pages',
+    {
+      title: 'Search pages',
+      description:
+        'Search page titles and text (prefix match) in the spaces you can see, newest first. One line per hit: title · space · page id · updated · plain-text snippet. Use get_page for the whole page.',
+      inputSchema: {
+        query: z.string().trim().min(1).max(200),
+        space_key: spaceKeySchema.optional(),
+        limit: limitSchema,
+      },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const hits = await sophia.search(input.query, input.space_key, input.limit);
+        if (hits.length === 0) return 'No pages match.';
+        return hits.map(searchLine).join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'recent_pages',
+    {
+      title: 'Recently updated pages',
+      description: 'The pages updated last, across the spaces you can see: title · space · page id · updated.',
+      inputSchema: { limit: limitSchema },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const pages = await sophia.recent(input.limit);
+        if (pages.length === 0) return 'No pages yet.';
+        return pages.map(recentLine).join('\n');
+      }),
+  );
+
+  // ---- Write ----
+
+  server.registerTool(
+    'create_page',
+    {
+      title: 'Create a page',
+      description:
+        'Create a page in a space (needs editor role there), at the root or under a parent page. Returns its id, version 1 and URL. To add files, create the page first, then upload_attachment and update_page. ' +
+        MARKDOWN_GUIDE,
+      inputSchema: {
+        space_key: spaceKeySchema,
+        title: z.string().trim().min(1).max(500),
+        body: z.string().max(1_000_000).optional().describe('Markdown body (empty page when omitted).'),
+        parent_page_id: z.uuid().optional().describe('Parent page; omit for the root of the space.'),
+      },
+      annotations: WRITE,
+    },
+    (input) =>
+      run(async () => {
+        const page = await sophia.createPage(input.space_key, {
+          title: input.title,
+          body: input.body,
+          parentPageId: input.parent_page_id,
+        });
+        return `Created ${pageSummary(sophia, page)}`;
+      }),
+  );
+
+  server.registerTool(
+    'update_page',
+    {
+      title: 'Update a page',
+      description:
+        'Save a new version of a page (needs editor role). Always read the page first (get_page) and send the version you read: if someone saved in between, Sophia answers 409 and you must re-read, merge their changes with yours and save again with the new version. Send the COMPLETE new body (it replaces the old one); title and body are each optional, the one you omit stays as it is. ' +
+        MARKDOWN_GUIDE,
+      inputSchema: {
+        page_id: pageIdSchema,
+        version: z.number().int().min(1).describe('The version you read with get_page (the current one at that moment).'),
+        title: z.string().trim().min(1).max(500).optional(),
+        body: z.string().max(10_000_000).optional().describe('The complete new Markdown body.'),
+      },
+      annotations: WRITE,
+    },
+    (input) =>
+      run(async () => {
+        if (input.title === undefined && input.body === undefined) {
+          throw new ToolInputError('Give a new title, a new body, or both.');
+        }
+        let { title, body } = input;
+        if (title === undefined || body === undefined) {
+          const current = await sophia.page(input.page_id);
+          title ??= current.title;
+          body ??= current.body;
+        }
+        const page = await sophia.savePage(input.page_id, { title, body, version: input.version });
+        return `Saved ${pageSummary(sophia, page)}`;
+      }),
+  );
+
+  // ---- Comments ----
+
+  server.registerTool(
+    'list_comments',
+    {
+      title: 'List comments of a page',
+      description:
+        'The comments of a page as threads (oldest first, replies indented). Each line: date, comment id, author and text; deleted ones that still hold replies show as "(deleted comment)".',
+      inputSchema: { page_id: pageIdSchema },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const comments = await sophia.comments(input.page_id);
+        if (comments.length === 0) return 'No comments.';
+        return commentLines(comments).join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'add_comment',
+    {
+      title: 'Comment on a page',
+      description:
+        'Add a comment to a page, or reply to one with parent_comment_id (reply to the first comment of a thread). Markdown, mentions `@[Name](user:<uuid>)` and ticket keys work; comments cannot carry files.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        body: z.string().trim().min(1).max(100_000),
+        parent_comment_id: z.uuid().optional().describe('Comment to reply to.'),
+      },
+      annotations: WRITE,
+    },
+    (input) =>
+      run(async () => {
+        const comment = await sophia.addComment(input.page_id, {
+          body: input.body,
+          parentCommentId: input.parent_comment_id,
+        });
+        return `Comment added (${comment.id}) at ${when(comment.createdAt)} UTC${input.parent_comment_id ? ' as a reply' : ''}.`;
+      }),
+  );
+
+  // ---- Attachments ----
+
+  server.registerTool(
+    'list_attachments',
+    {
+      title: 'List files of a page',
+      description:
+        'The ready files of a page: name · type · size · the token `![name](attachment:<uuid>)` that shows the file in a body.',
+      inputSchema: { page_id: pageIdSchema },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const files = await sophia.attachments(input.page_id);
+        if (files.length === 0) return 'This page has no files.';
+        return files.map(attachmentLine).join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'upload_attachment',
+    {
+      title: 'Upload a file to a page',
+      description:
+        'Upload a local file (absolute path on the machine running this server) to a page you can edit. Returns the token `![name](attachment:<uuid>)`: paste it where the file should show in the body, then save with update_page. The server decides which file types and sizes it takes and says so when it refuses one.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        path: z.string().min(1).max(1024).describe('Absolute path of a local file (also ~/… or file://).'),
+      },
+      annotations: WRITE,
+    },
+    (input) =>
+      run(async () => {
+        const { attachment, token } = await uploadLocalFile(
+          sophia,
+          input.page_id,
+          input.path,
+          config.maxFileBytes,
+        );
+        return `Uploaded ${truncate(attachment.fileName, 120)} (${attachment.contentType}, ${attachment.sizeBytes} bytes).\nPaste in the body: ${token}\nThe file only shows on the page once a saved version contains that token (update_page).`;
+      }),
+  );
+
+  registerImportTools(server, sophia, config);
+}
