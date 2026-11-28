@@ -9,7 +9,7 @@ It runs locally over stdio (`npx -y @sophia-wiki/mcp`) and calls the Sophia REST
 
 ## 1. Create a token
 
-In Sophia, open your profile → **API tokens** and create a token (shown **once**, `sph_…`). Scopes:
+In Sophia, open **Conectar con IA** in the sidebar (`/connect-ai`) and create a token (shown **once**, `sph_…`). Scopes:
 
 | Scope | Allows |
 | --- | --- |
@@ -113,7 +113,7 @@ no mail, no notifications and no per-row audit events.
 3. `import_ids` gives deterministic ids (UUIDv5 of `confluence_page:<id>` or `confluence_attachment:<id>`),
    so you can write `[Title](/sophia/spaces/<KEY>/pages/<uuid>)` and `![name](attachment:<uuid>)` in a body
    **before** the target exists, and a retry produces the same ids.
-4. `import_page` per page (parents first), with `versions` oldest first; the last one is the current text.
+4. `import_page` per page (parents first; `parent_page_id` takes a Sophia id or an imported Confluence id), with `versions` oldest first; the last one is the current text. Histories over 500 versions (or ~20 MB) are split into requests automatically.
 5. `import_attachment` per file (local path, or a URL: for URLs on `ATLASSIAN_SITE_URL` it signs in with
    basic auth, and those credentials are never sent to any other host, redirects included). The file is
    streamed to a temporary file, checked against the size cap, then reserved, uploaded to storage and completed.

@@ -1,6 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { attachmentToken, importAttachment } from './attachments.js';
+import { chunkVersions } from './chunks.js';
+import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import {
   IMPORT,
@@ -12,7 +14,7 @@ import {
   spaceKeySchema,
   userIdSchema,
 } from './common.js';
-import { pagePath, IMPORT_TYPES, SPACE_ROLES, Sophia } from './sophia.js';
+import { pagePath, IMPORT_TYPES, SPACE_ROLES, Sophia, ToolInputError } from './sophia.js';
 import type { ImportUser, ImportVersion } from './sophia.js';
 import type { ToolConfig } from './tools.js';
 
@@ -29,7 +31,7 @@ const versionsSchema = z
     }),
   )
   .min(1)
-  .max(500);
+  .max(5000);
 
 const toVersions = (
   versions: { title: string; body: string; author_user_id: string; authored_at: string }[],
@@ -47,6 +49,37 @@ const sourceIdSchema = (what: string) =>
 function userLine(user: ImportUser): string {
   return `${user.id} · ${user.displayName} · ${user.email}${user.deactivated ? ' · deactivated' : ''}`;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A parent given as a Sophia id (a uuid, used as is) or as a Confluence id,
+ * which is resolved through the import map (it must be imported already).
+ */
+async function resolveParent(
+  sophia: Sophia,
+  value: string | undefined,
+  type: 'confluence_page' | 'confluence_comment',
+): Promise<string | undefined> {
+  if (value === undefined) return undefined;
+  if (UUID.test(value)) return value.toLowerCase();
+  const [row] = await sophia.importMap(type, [value]);
+  if (!row) {
+    throw new ToolInputError(
+      `The parent ${type.replace('confluence_', '')} "${value}" is not imported yet. Import parents before their children, or pass its Sophia id.`,
+    );
+  }
+  return row.entityId;
+}
+
+const parentSchema = (what: string) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe(`Parent ${what}: its Sophia id (uuid) or its Confluence id (resolved through the import map; it must be imported already).`);
 
 const pageResult = (page: { id: string; version: number }, spaceKey?: string) =>
   `${page.id} · version ${page.version}${spaceKey ? ` · link inside bodies: ${pagePath(spaceKey, page.id)}` : ''}`;
@@ -191,13 +224,13 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Import a page with its history (import)',
       description:
         NEEDS +
-        'Create a page with its WHOLE history. versions go in chronological order (oldest first): the last one is the current text, the earlier ones become history. Idempotent by source_id (created=false, nothing changes). The page id is deterministic (see import_ids), so you can write internal links to ANY page, imported or not, in one pass: `/sophia/spaces/<KEY>/pages/<id from import_ids>`. Same for files: write `![name](attachment:<id from import_ids>)` and upload later with import_attachment. A 409 IMPORT_ID_TAKEN means the id already exists for another source. Parents must exist first (import parents before children; parent_page_id = the id of the parent). position orders siblings. Very large histories: send the first batch here and the rest, in order, with import_page_versions. ' +
+        'Create a page with its WHOLE history. versions go in chronological order (oldest first): the last one is the current text, the earlier ones become history. Idempotent by source_id (created=false, nothing changes). The page id is deterministic (see import_ids), so you can write internal links to ANY page, imported or not, in one pass: `/sophia/spaces/<KEY>/pages/<id from import_ids>`. Same for files: write `![name](attachment:<id from import_ids>)` and upload later with import_attachment. A 409 IMPORT_ID_TAKEN means the id belongs to something not imported from this source. Parents must exist first (import parents before children). position orders siblings. More than 500 versions (or over ~20 MB of text) are split automatically: the first request creates the page and the rest are appended in order. If a later request fails, the error says how many versions got in: continue with import_page_versions. parent_page_id takes a Sophia id or an already imported Confluence id. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         space_key: spaceKeySchema,
         source_id: sourceIdSchema('page'),
         id: z.uuid().optional().describe('Sophia page id. Defaults to the deterministic id import_ids gives for this source_id: leave it out unless you need another.'),
-        parent_page_id: z.uuid().optional().describe('Sophia id of the parent page; omit for the space root.'),
+        parent_page_id: parentSchema('page'),
         position: z.number().int().min(0).max(1_000_000).optional().describe('Order among siblings (0 first).'),
         created_by_user_id: userIdSchema,
         created_at: isoSchema,
@@ -211,17 +244,34 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
     },
     (input) =>
       run(async () => {
+        const [first, ...rest] = chunkVersions(toVersions(input.versions));
         const { page, created } = await sophia.importPage(input.space_key, {
           id: input.id ?? importId('confluence_page', input.source_id),
           sourceId: input.source_id,
-          parentPageId: input.parent_page_id,
+          parentPageId: await resolveParent(sophia, input.parent_page_id, 'confluence_page'),
           position: input.position,
           createdByUserId: input.created_by_user_id,
           createdAt: input.created_at,
-          versions: toVersions(input.versions),
+          versions: first,
           trashed: input.trashed && { at: input.trashed.at, byUserId: input.trashed.by_user_id },
         });
-        return `${created ? 'Created' : 'Already imported (unchanged)'} page ${pageResult(page, input.space_key)}`;
+        let current = page;
+        // An already imported page is left alone: its history is not extended.
+        if (created) {
+          let sent = first.length;
+          try {
+            for (const chunk of rest) {
+              current = (await sophia.importVersions(page.id, chunk)).page;
+              sent += chunk.length;
+            }
+          } catch (error) {
+            throw new ToolInputError(
+              `${describeError(error)}\nProgress: page ${page.id} was created, but only the first ${sent} of ${input.versions.length} versions were imported. Send the rest (from index ${sent}, oldest first) with import_page_versions; do not call import_page again.`,
+            );
+          }
+        }
+        const extra = created && rest.length > 0 ? ` (history sent in ${rest.length + 1} requests)` : '';
+        return `${created ? 'Created' : 'Already imported (unchanged)'} page ${pageResult(current, input.space_key)}${extra}`;
       }),
   );
 
@@ -231,7 +281,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Add later versions to an imported page (import)',
       description:
         NEEDS +
-        'Append versions (oldest first) after the page\'s current one, for a second pass, a long history sent in batches, or a final version with corrected links. They must be newer than what the page already has. The last one becomes the current text. Not idempotent: do not resend a batch that succeeded. ' +
+        'Append versions (oldest first) after the page\'s current one, for a second pass, a long history sent in batches, or a final version with corrected links. They must be newer than what the page already has. The last one becomes the current text. Batches above 500 versions or ~20 MB are split automatically. Not idempotent: do not resend a batch that succeeded. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         page_id: pageIdSchema,
@@ -241,8 +291,21 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
     },
     (input) =>
       run(async () => {
-        const { page } = await sophia.importVersions(input.page_id, toVersions(input.versions));
-        return `Added ${input.versions.length} version(s). Page now at ${pageResult(page)}`;
+        const chunks = chunkVersions(toVersions(input.versions));
+        let page = { id: input.page_id, version: 0 };
+        let sent = 0;
+        try {
+          for (const chunk of chunks) {
+            page = (await sophia.importVersions(input.page_id, chunk)).page;
+            sent += chunk.length;
+          }
+        } catch (error) {
+          if (sent === 0) throw error;
+          throw new ToolInputError(
+            `${describeError(error)}\nProgress: ${sent} of ${input.versions.length} versions were added; resend from index ${sent}.`,
+          );
+        }
+        return `Added ${sent} version(s)${chunks.length > 1 ? ` in ${chunks.length} requests` : ''}. Page now at ${pageResult(page)}`;
       }),
   );
 
@@ -290,11 +353,11 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Import a comment (import)',
       description:
         NEEDS +
-        'Create a comment on an imported page with its original author and dates. Idempotent by source_id. Replies use parent_comment_id = Sophia id of a comment you imported before (the id comes from this tool); the API flattens threads to ONE level: a reply to a reply attaches to the first comment of the thread. Comments cannot carry files. Markdown rules are the same as pages (mentions, ticket keys, links); raw HTML is not rendered.',
+        'Create a comment on an imported page with its original author and dates. Idempotent by source_id. Replies use parent_comment_id = the Sophia id, or the Confluence id, of a comment you imported before; the API flattens threads to ONE level: a reply to a reply attaches to the first comment of the thread. Comments cannot carry files. Markdown rules are the same as pages (mentions, ticket keys, links); raw HTML is not rendered.',
       inputSchema: {
         page_id: pageIdSchema,
         source_id: sourceIdSchema('comment'),
-        parent_comment_id: z.uuid().optional(),
+        parent_comment_id: parentSchema('comment'),
         body: z.string().trim().min(1).max(100_000),
         author_user_id: userIdSchema,
         created_at: isoSchema,
@@ -306,7 +369,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       run(async () => {
         const { comment, created } = await sophia.importComment(input.page_id, {
           sourceId: input.source_id,
-          parentCommentId: input.parent_comment_id,
+          parentCommentId: await resolveParent(sophia, input.parent_comment_id, 'confluence_comment'),
           body: input.body,
           authorUserId: input.author_user_id,
           createdAt: input.created_at,

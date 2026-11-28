@@ -138,7 +138,7 @@ export interface ImportVersion {
 export interface ImportPageInput {
   id: string;
   sourceId: string;
-  parentPageId?: string;
+  parentPageId?: string | null;
   position?: number;
   createdByUserId: string;
   createdAt: string;
@@ -288,19 +288,20 @@ export class Sophia {
     );
   }
 
-  /** Only signs the PUT: nothing is inserted until the complete call. */
+  /** Signs the PUT (nothing is inserted yet); an already imported source answers upload: null. */
   importReserveAttachment(pageId: string, input: ImportAttachmentInput) {
-    return this.api.post<{ upload: Reservation['upload'] }>(
-      `/import/pages/${enc(pageId)}/attachments`,
-      input,
-    );
+    return this.api.post<{
+      attachment: Attachment;
+      upload: Reservation['upload'] | null;
+      created: boolean;
+    }>(`/import/pages/${enc(pageId)}/attachments`, input);
   }
 
-  /** Same body as the reservation: creates the attachment, ready. */
-  importCompleteAttachment(input: ImportAttachmentInput) {
-    return this.api.post<{ attachment?: Attachment; created?: boolean }>(
+  /** The reserve body plus pageId (and body.id must equal the route id): creates the attachment, ready. */
+  importCompleteAttachment(pageId: string, input: ImportAttachmentInput) {
+    return this.api.post<{ attachment: Attachment; created: boolean }>(
       `/import/attachments/${enc(input.id)}/complete`,
-      input,
+      { ...input, pageId },
     );
   }
 

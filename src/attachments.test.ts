@@ -188,16 +188,22 @@ interface Recorded {
   puts: { url: string; headers: Record<string, string>; size: number }[];
 }
 
-function fakeSophia(options: { created?: boolean; noUpload?: boolean } = {}): { sophia: Sophia; rec: Recorded } {
+function fakeSophia(options: { known?: boolean } = {}): { sophia: Sophia; rec: Recorded } {
   const rec: Recorded = { calls: [], bodies: [], puts: [] };
+  const view = { id: ID, pageId: PAGE, fileName: 'shot.PNG', contentType: 'image/png', sizeBytes: 12, status: 'ready' };
   const api: SophiaApi = {
     get: () => Promise.reject(new Error('unexpected GET')),
     put: () => Promise.reject(new Error('unexpected PUT')),
     post: <T>(path: string, body: unknown) => {
       rec.calls.push(`POST ${path.replace(PAGE, ':page').replace(ID, ':id')}`);
       rec.bodies.push(body as Record<string, unknown>);
-      if (path.endsWith('/complete')) return Promise.resolve({ attachment: { id: ID, fileName: (body as { fileName: string }).fileName, contentType: 'x', sizeBytes: 1 }, created: options.created ?? true } as T);
-      return Promise.resolve({ upload: options.noUpload ? undefined : { url: 'https://storage.test/put', method: 'PUT', headers: { 'Content-Type': 'image/png', 'x-amz-checksum': 'z' } } } as T);
+      if (path.endsWith('/complete')) return Promise.resolve({ attachment: view, created: true } as T);
+      if (options.known) return Promise.resolve({ attachment: view, upload: null, created: false } as T);
+      return Promise.resolve({
+        attachment: { ...view, status: 'pending' },
+        upload: { url: 'https://storage.test/put', method: 'PUT', headers: { 'Content-Type': 'image/png', 'x-amz-checksum': 'z' } },
+        created: true,
+      } as T);
     },
     putFile: (url, body, headers) => {
       rec.calls.push('PUT storage');
@@ -212,7 +218,7 @@ describe('import_attachment flow', () => {
   const base = { pageId: PAGE, id: ID, sourceId: 'att-1', uploadedByUserId: USER, createdAt: '2020-01-01T00:00:00.000Z' };
   const limits = (atl = true) => ({ maxFileBytes: 10_000, atlassian: atl ? atlassian() : null });
 
-  it('reserves with the chosen id, PUTs with the signed headers, then completes with the SAME body', async () => {
+  it('reserves with the chosen id, PUTs with the signed headers, then completes with the same body plus pageId', async () => {
     const { sophia, rec } = fakeSophia();
     const result = await importAttachment(sophia, limits(), { ...base, path: join(folder, 'shot.PNG') });
     assert.deepEqual(rec.calls, ['POST /import/pages/:page/attachments', 'PUT storage', 'POST /import/attachments/:id/complete']);
@@ -220,7 +226,7 @@ describe('import_attachment flow', () => {
       id: ID, sourceId: 'att-1', fileName: 'shot.PNG', contentType: 'image/png', sizeBytes: PNG.length,
       uploadedByUserId: USER, createdAt: '2020-01-01T00:00:00.000Z',
     });
-    assert.deepEqual(rec.bodies[1], rec.bodies[0]);
+    assert.deepEqual(rec.bodies[1], { ...rec.bodies[0], pageId: PAGE });
     assert.deepEqual(rec.puts, [{ url: 'https://storage.test/put', headers: { 'Content-Type': 'image/png', 'x-amz-checksum': 'z' }, size: PNG.length }]);
     assert.equal(result.token, `![shot.PNG](attachment:${ID})`);
     assert.equal(result.created, true);
@@ -253,9 +259,11 @@ describe('import_attachment flow', () => {
     assert.deepEqual(rec.calls, []);
   });
 
-  it('reports a retry as already imported', async () => {
-    const { sophia } = fakeSophia({ created: false });
+  it('uploads nothing when the source was already imported (upload: null)', async () => {
+    const { sophia, rec } = fakeSophia({ known: true });
     const result = await importAttachment(sophia, limits(), { ...base, path: join(folder, 'shot.PNG') });
     assert.equal(result.created, false);
+    assert.equal(result.uploaded, false);
+    assert.deepEqual(rec.calls, ['POST /import/pages/:page/attachments']);
   });
 });

@@ -329,8 +329,9 @@ export interface ImportAttachmentArgs {
  * import_attachment: the importer already chose `id` and wrote it in the body.
  * Gets the file (local, or downloaded to a temp file), reserves it with that
  * id and the real size (the API only signs the PUT), PUTs it and completes it
- * with the same body, which is what creates the attachment. Idempotent by
- * sourceId: the API answers created=false for a file already imported.
+ * with the same body plus pageId, which is what creates the attachment.
+ * Idempotent by sourceId: an already imported file answers created=false with
+ * no upload, and nothing is sent to storage.
  */
 export async function importAttachment(
   sophia: Sophia,
@@ -355,23 +356,22 @@ export async function importAttachment(
       createdAt: args.createdAt,
     };
     const reservation = await sophia.importReserveAttachment(args.pageId, input);
-    if (reservation.upload) {
-      const bytes = await readFile(file.path);
-      await sophia.api.putFile(reservation.upload.url, bytes, reservation.upload.headers ?? {});
+    if (!reservation.created || !reservation.upload) {
+      // Already imported from this source: nothing to upload.
+      const { attachment } = reservation;
+      return { attachment, created: false, uploaded: false, token: attachmentToken(attachment.id, attachment.fileName) };
     }
-    const done = await sophia.importCompleteAttachment(input);
-    const created = done.created !== false;
-    const attachment: Attachment = done.attachment ?? {
-      id: args.id,
-      pageId: args.pageId,
-      fileName: file.name,
-      contentType: file.contentType,
-      sizeBytes: file.size,
-      status: 'ready',
-      uploadedBy: { id: args.uploadedByUserId, displayName: '' },
-      createdAt: args.createdAt,
+    const bytes = await readFile(file.path);
+    await sophia.api.putFile(reservation.upload.url, bytes, reservation.upload.headers ?? {});
+    // complete takes the same body as the reservation, plus the page
+    const done = await sophia.importCompleteAttachment(args.pageId, input);
+    const { attachment } = done;
+    return {
+      attachment,
+      created: done.created,
+      uploaded: true,
+      token: attachmentToken(attachment.id, attachment.fileName),
     };
-    return { attachment, created, uploaded: true, token: attachmentToken(args.id, attachment.fileName) };
   } finally {
     await file.cleanup();
   }

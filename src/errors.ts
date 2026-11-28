@@ -2,7 +2,7 @@ import { NETWORK_ERROR, SophiaApiError, StorageUploadError } from './client.js';
 import { ToolInputError } from './sophia.js';
 
 const CREATE_TOKEN_HINT =
-  'The user can create one in Sophia (their profile → API tokens) and put it in SOPHIA_TOKEN.';
+  'The user can create one in Sophia ("Conectar con IA" in the sidebar) and put it in SOPHIA_TOKEN.';
 
 /** Scopes as the token screen names them, for the hints. */
 const SCOPE_NAMES: Record<string, string> = {
@@ -48,7 +48,7 @@ export function describeError(error: unknown): string {
         .filter((s): s is string => typeof s === 'string')
         .map((s) => `${s} (${SCOPE_NAMES[s] ?? s})`);
       const names = scopes.length > 0 ? scopes.join(', ') : 'a scope it does not have';
-      return `Permission denied (403): this token lacks the scope ${names}. Do not retry; tell the user. To allow it they must create a token with that scope in Sophia (their profile → API tokens).${
+      return `Permission denied (403): this token lacks the scope ${names}. Do not retry; tell the user. To allow it they must create a token with that scope in Sophia ("Conectar con IA" in the sidebar).${
         scopes.some((s) => s.startsWith('import:write'))
           ? ' import:write also needs the token owner to be a global admin.'
           : ''
@@ -91,8 +91,30 @@ export function describeError(error: unknown): string {
       return 'A space with that key already exists (409). Use another key, or import_create_space with the same sourceId to get the existing one.';
     case 'SPACE_KEY_INVALID':
       return 'Invalid space key (400): 2 to 50 characters, an uppercase letter first, then uppercase letters or digits (e.g. ENG, DOCS2).';
+    case 'IMPORT_VERSIONS_INVALID': {
+      const reasons: Record<string, string> = {
+        empty: 'the versions list is empty',
+        too_many: 'too many versions in one request (at most 500; import_page splits them for you, import_page_versions takes batches of up to 500)',
+        not_chronological: 'versions must be in chronological order, oldest first, by authored_at',
+        before_current: 'these versions are not newer than the page current one: import_page_versions only appends later versions',
+      };
+      const reason = String(error.details.reason ?? '');
+      return `Sophia rejected the versions (400): ${reasons[reason] ?? message}.`;
+    }
+    case 'IMPORT_LOOKUP_TOO_MANY': {
+      const max = Number(error.details.max);
+      return `Too many source ids in one lookup (400)${max > 0 ? `: at most ${max}` : ''}. Split them into smaller calls.`;
+    }
+    case 'API_TOKEN_LIMIT': {
+      const max = Number(error.details.max);
+      return `The user already has the maximum of active API tokens (409${max > 0 ? `: ${max}` : ''}). They must revoke one in Sophia ("Conectar con IA").`;
+    }
+    case 'API_TOKEN_SCOPE_NOT_ALLOWED':
+      return 'Permission denied (403): the import:write scope is only for global admins. The token owner is not one.';
+    case 'API_TOKEN_NOT_FOUND':
+      return 'Not found (404): that API token does not exist or is not one of the user.';
     case 'IMPORT_ID_TAKEN':
-      return 'That id already exists for a different source (409), so this is not a retry. Check the source_id and id you sent; import_lookup shows what the source id maps to.';
+      return 'That id already belongs to something that was not imported from this source (409), so this is not a retry. Check the source_id and id you sent; import_lookup shows what the source id maps to.';
     case 'COMMENT_DELETED':
       return 'That comment was deleted (409), so it cannot take replies.';
     case 'USER_EMAIL_IN_USE':

@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { NETWORK_ERROR, SophiaApi, SophiaApiError, SophiaClient, readConfig } from './client.js';
 import { describeError } from './errors.js';
 import { IMPORT_NAMESPACE, importId, uuidv5 } from './ids.js';
+import { chunkVersions } from './chunks.js';
 import { Sophia, ToolInputError } from './sophia.js';
 import { registerTools } from './tools.js';
 
@@ -71,6 +72,19 @@ describe('Deterministic ids', () => {
   });
 });
 
+describe('Version chunks', () => {
+  const v = (n: number, size = 10) => ({ title: `v${n}`, body: 'x'.repeat(size), authorUserId: U1, authoredAt: '2020-01-01T00:00:00Z' });
+  it('splits by count and by bytes, keeping order', () => {
+    const many = Array.from({ length: 1201 }, (_, i) => v(i));
+    assert.deepEqual(chunkVersions(many).map((c) => c.length), [500, 500, 201]);
+    assert.deepEqual(chunkVersions(many).flat().map((x) => x.title), many.map((x) => x.title));
+    const big = [v(1, 600), v(2, 600), v(3, 600)];
+    assert.deepEqual(chunkVersions(big, 500, 1000).map((c) => c.length), [1, 1, 1]);
+    assert.throws(() => chunkVersions([v(1, 5000)], 500, 1000), /Shorten its body/);
+    assert.deepEqual(chunkVersions([]), []);
+  });
+});
+
 describe('API errors as messages for the AI', () => {
   it('names the missing scope and says not to retry', () => {
     const message = describeError(
@@ -97,6 +111,18 @@ describe('API errors as messages for the AI', () => {
     assert.match(mention, /import_ensure_user/);
   });
 
+  it('maps the import and token codes', () => {
+    const reason = (r: string) => describeError(new SophiaApiError(400, 'x', 'IMPORT_VERSIONS_INVALID', {}, { reason: r }));
+    assert.match(reason('not_chronological'), /oldest first/);
+    assert.match(reason('before_current'), /only appends later versions/);
+    assert.match(reason('too_many'), /at most 500/);
+    assert.match(reason('empty'), /empty/);
+    assert.match(describeError(new SophiaApiError(400, 'x', 'IMPORT_LOOKUP_TOO_MANY', {}, { max: 200 })), /at most 200/);
+    assert.match(describeError(new SophiaApiError(409, 'x', 'API_TOKEN_LIMIT', {}, { max: 20 })), /409: 20.*Conectar con IA/);
+    assert.match(describeError(new SophiaApiError(403, 'x', 'API_TOKEN_SCOPE_NOT_ALLOWED')), /global admins/);
+    assert.match(describeError(new SophiaApiError(401, 'x', 'API_TOKEN_INVALID')), /"Conectar con IA" in the sidebar/);
+  });
+
   it('handles tokens, types, ids, network and plain statuses', () => {
     assert.match(describeError(new SophiaApiError(401, 'x', 'API_TOKEN_INVALID')), /expired, revoked/);
     assert.match(describeError(new SophiaApiError(403, 'x', 'API_TOKEN_ROUTE_NOT_ALLOWED')), /web app/);
@@ -104,7 +130,7 @@ describe('API errors as messages for the AI', () => {
       describeError(new SophiaApiError(400, 'x', 'ATTACHMENT_TYPE_NOT_ALLOWED', {}, { allowed: ['image/png', 'text/csv'] })),
       /image\/png, text\/csv/,
     );
-    assert.match(describeError(new SophiaApiError(409, 'x', 'IMPORT_ID_TAKEN')), /another source|different source/);
+    assert.match(describeError(new SophiaApiError(409, 'x', 'IMPORT_ID_TAKEN')), /not imported from this source/);
     assert.match(describeError(new SophiaApiError(NETWORK_ERROR, 'Could not reach Sophia')), /SOPHIA_API_URL/);
     assert.match(describeError(new SophiaApiError(404, 'Page not found', 'PAGE_NOT_FOUND')), /Not found \(404\)/);
     assert.match(describeError(new SophiaApiError(429, 'slow')), /429/);
@@ -193,7 +219,8 @@ class FakeApi implements SophiaApi {
         { id: U1, email: 'ana@example.test', displayName: 'Ana Perez', deactivated: false },
         { id: U2, email: 'bo@example.test', displayName: 'Bo', deactivated: true },
       ]);
-    if (path === '/import/map') return answer([{ sourceId: '100', entityId: P1 }]);
+    if (path === '/import/map')
+      return answer((query?.sourceIds as string[]).filter((id) => id === '100' || id === 'cm-1').map((id) => ({ sourceId: id, entityId: id === '100' ? P1 : F1 })));
     if (path.startsWith('/import/pages/') && path.endsWith('/check')) return answer({ missingAttachments: [F1] });
     throw new Error(`Unexpected GET ${path}`);
   }
@@ -213,7 +240,7 @@ class FakeApi implements SophiaApi {
     if (path === '/import/users') return answer({ user: { id: U2, email: body.email, displayName: 'Bo', deactivated: body.deactivated }, created: true });
     if (path === '/import/spaces') return answer({ space: { id: 's9', key: body.key, name: body.name }, created: false });
     if (path === '/import/spaces/ENG/pages') return answer({ page: { id: body.id, version: (body.versions as unknown[]).length }, created: true });
-    if (path === `/import/pages/${P1}/versions`) return answer({ page: { id: P1, version: 7 } });
+    if (path.endsWith('/versions') && path.startsWith('/import/pages/')) return answer({ page: { id: path.split('/')[3], version: 7 } });
     if (path === `/import/pages/${P1}/comments`) return answer({ comment: { id: 'ic1' }, created: true });
     throw new Error(`Unexpected POST ${path}`);
   }
@@ -450,6 +477,27 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.equal(bad.isError, true);
   });
 
+  it('import_page resolves a Confluence parent, accepts a uuid parent and splits long histories', async () => {
+    const version = (i: number) => ({ title: `v${i}`, body: 'b', author_user_id: U1, authored_at: '2020-01-01T00:00:00.000Z' });
+    const args = { space_key: 'ENG', source_id: '200', created_by_user_id: U1, created_at: '2020-01-01T00:00:00.000Z' };
+    const result = await call('import_page', { ...args, parent_page_id: '100', versions: Array.from({ length: 1100 }, (_, i) => version(i)) });
+    const writes = api.writes();
+    assert.equal(writes.length, 3);
+    assert.equal((writes[0].body as Record<string, unknown>).parentPageId, P1);
+    assert.equal((writes[0].body as { versions: unknown[] }).versions.length, 500);
+    assert.match(writes[1].path, new RegExp(`^/import/pages/${importId('confluence_page', '200')}/versions$`));
+    assert.equal((writes[2].body as { versions: unknown[] }).versions.length, 100);
+    assert.match(result.text, /history sent in 3 requests/);
+    api.calls = [];
+    await call('import_page', { ...args, parent_page_id: P2, versions: [version(1)] });
+    assert.equal((api.writes()[0].body as Record<string, unknown>).parentPageId, P2);
+    assert.equal(api.calls.length, 1, 'a uuid parent needs no lookup');
+    api.calls = [];
+    const orphan = await call('import_page', { ...args, parent_page_id: '999', versions: [version(1)] });
+    assert.match(orphan.text, /parent page "999" is not imported yet/);
+    assert.equal(api.writes().length, 0);
+  });
+
   it('import_page_versions, import_comment, import_lookup and import_check_page', async () => {
     const more = await call('import_page_versions', {
       page_id: P1,
@@ -464,6 +512,11 @@ describe('Tools, through an MCP client, with a fake API', () => {
       sourceId: 'c-1', parentCommentId: undefined, body: 'hi', authorUserId: U2, createdAt: '2021-01-01T00:00:00Z', editedAt: '2021-01-02T00:00:00Z',
     });
     assert.match(comment.text, /Created comment ic1/);
+    // a Confluence parent id goes through the import map
+    await call('import_comment', { page_id: P1, source_id: 'c-2', parent_comment_id: 'cm-1', body: 'r', author_user_id: U2, created_at: '2021-01-01T00:00:00Z' });
+    assert.equal((api.writes().at(-1)?.body as Record<string, unknown>).parentCommentId, F1);
+    const notYet = await call('import_comment', { page_id: P1, source_id: 'c-3', parent_comment_id: 'nope', body: 'r', author_user_id: U2, created_at: '2021-01-01T00:00:00Z' });
+    assert.match(notYet.text, /not imported yet/);
     const lookup = await call('import_lookup', { source_ids: ['100', '101'] });
     assert.deepEqual(api.calls.at(-1)?.query, { type: 'confluence_page', sourceIds: ['100', '101'] });
     assert.equal(lookup.text, `100 → ${P1}\nNot imported: 101`);

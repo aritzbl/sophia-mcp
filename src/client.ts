@@ -90,7 +90,7 @@ export function readConfig(
   }
   if (!token) {
     problems.push(
-      'SOPHIA_TOKEN is not set. Create an API token in Sophia (your profile → API tokens) and set it in the MCP config.',
+      'SOPHIA_TOKEN is not set. Create an API token in Sophia ("Conectar con IA" in the sidebar) and set it in the MCP config.',
     );
   } else if (!token.startsWith('sph_')) {
     problems.push('SOPHIA_TOKEN does not look like a Sophia token (they start with "sph_").');
