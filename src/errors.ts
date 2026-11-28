@@ -1,0 +1,126 @@
+import { NETWORK_ERROR, SophiaApiError, StorageUploadError } from './client.js';
+import { ToolInputError } from './sophia.js';
+
+const CREATE_TOKEN_HINT =
+  'The user can create one in Sophia (their profile → API tokens) and put it in SOPHIA_TOKEN.';
+
+/** Scopes as the token screen names them, for the hints. */
+const SCOPE_NAMES: Record<string, string> = {
+  'pages:read': 'read pages',
+  'pages:write': 'create and edit pages',
+  'comments:write': 'comment',
+  'attachments:write': 'upload files',
+  'import:write': 'import (global admin only)',
+};
+
+/** Why a body was refused (details.reason of PAGE_BODY_INVALID / COMMENT_BODY_INVALID). */
+const BODY_REASONS: Record<string, string> = {
+  link_scheme:
+    'a link or image points somewhere not allowed. Links: http(s), mailto, /site-paths, #anchors, attachment:<uuid> and user:<uuid> tokens. Images: attachment:<uuid> or http(s). Convert anything else to plain text (relative or javascript: links are refused).',
+  attachment_not_allowed: 'comments cannot carry files; put the file on the page instead.',
+  attachment_not_available:
+    'the body shows a file (![name](attachment:<uuid>)) that is not a finished attachment of this space. Upload it first (upload_attachment, or import_attachment with that same id) and use the id exactly. For imports, import_check_page lists the missing ones.',
+  mention_unknown:
+    'the body mentions a person who does not exist. Use ids from import_find_users / import_ensure_user in @[Name](user:<uuid>), or write plain text.',
+  nesting_too_deep: 'quotes or lists are nested too deeply; flatten them.',
+  too_complex: 'the Markdown is too complex to process; split it or simplify it.',
+};
+
+/**
+ * Turns any failure into a sentence an AI can act on (and repeat to the
+ * user): what went wrong and what would fix it. Never includes a token.
+ */
+export function describeError(error: unknown): string {
+  if (error instanceof ToolInputError || error instanceof StorageUploadError) {
+    return error.message;
+  }
+  if (!(error instanceof SophiaApiError)) {
+    return `Unexpected error: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  // The texts below add their own period.
+  const message = error.apiMessage.replace(/\.+$/, '');
+  switch (error.code) {
+    case 'API_TOKEN_INVALID':
+      return `Sophia rejected the token: it is wrong, expired, revoked, or its owner was deactivated. ${CREATE_TOKEN_HINT}`;
+    case 'API_TOKEN_SCOPE_MISSING': {
+      const required = error.details.required;
+      const scopes = (Array.isArray(required) ? required : [required])
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => `${s} (${SCOPE_NAMES[s] ?? s})`);
+      const names = scopes.length > 0 ? scopes.join(', ') : 'a scope it does not have';
+      return `Permission denied (403): this token lacks the scope ${names}. Do not retry; tell the user. To allow it they must create a token with that scope in Sophia (their profile → API tokens).${
+        scopes.some((s) => s.startsWith('import:write'))
+          ? ' import:write also needs the token owner to be a global admin.'
+          : ''
+      }`;
+    }
+    case 'API_TOKEN_ROUTE_NOT_ALLOWED':
+      return 'Permission denied (403): Sophia does not allow this action through an API token. The user has to do it in the web app.';
+    case 'PAGE_VERSION_CONFLICT':
+      return 'Conflict (409): someone saved a newer version of this page. Do not retry as is: read the page again with get_page, merge your change into its current body (keep their edits), and call update_page again with the NEW version.';
+    case 'PAGE_BODY_INVALID':
+    case 'COMMENT_BODY_INVALID': {
+      const reason = String(error.details.reason ?? '');
+      const why = BODY_REASONS[reason] ?? message;
+      return `Sophia rejected the Markdown (400): ${why}`;
+    }
+    case 'PAGE_BODY_TOO_LARGE':
+    case 'COMMENT_BODY_TOO_LARGE':
+      return `The text is too large (413): ${message}. Split the content into several pages (or shorten it).`;
+    case 'ATTACHMENT_TYPE_NOT_ALLOWED': {
+      const allowed = error.details.allowed;
+      const list = Array.isArray(allowed) ? ` Allowed types: ${allowed.map(String).join(', ')}.` : '';
+      return `Sophia does not accept this file type (400).${list}`;
+    }
+    case 'ATTACHMENT_TOO_LARGE': {
+      const max = Number(error.details.maxBytes);
+      return `The file is too large (413)${max > 0 ? `: the limit for this type is ${Math.round(max / 1024 / 1024)} MB` : ''}.`;
+    }
+    case 'ATTACHMENT_TOO_MANY_PENDING':
+      return 'Too many uploads are waiting to be completed (409). Wait a minute (Sophia purges forgotten ones) and try again with fewer files at a time.';
+    case 'ATTACHMENT_UPLOAD_MISSING':
+    case 'ATTACHMENT_UPLOAD_MISMATCH':
+      return `Sophia did not find the file it expected in storage, or its type or size did not match what was declared (409): ${message}. Reserve and upload it again.`;
+    case 'STORAGE_NOT_CONFIGURED':
+      return 'Sophia has no file storage configured (503), so files cannot be uploaded. Tell the user.';
+    case 'SPACE_ARCHIVED':
+      return 'The space is archived (409): it is read-only. A space admin has to unarchive it.';
+    case 'PAGE_IN_TRASH':
+      return 'The page is in the trash (409). Restore it in the web app first.';
+    case 'SPACE_KEY_IN_USE':
+      return 'A space with that key already exists (409). Use another key, or import_create_space with the same sourceId to get the existing one.';
+    case 'SPACE_KEY_INVALID':
+      return 'Invalid space key (400): 2 to 50 characters, an uppercase letter first, then uppercase letters or digits (e.g. ENG, DOCS2).';
+    case 'IMPORT_ID_TAKEN':
+      return 'That id already exists for a different source (409), so this is not a retry. Check the source_id and id you sent; import_lookup shows what the source id maps to.';
+    case 'COMMENT_DELETED':
+      return 'That comment was deleted (409), so it cannot take replies.';
+    case 'USER_EMAIL_IN_USE':
+      return 'That email already belongs to another person (409).';
+    default:
+  }
+  switch (error.status) {
+    case NETWORK_ERROR:
+      return `${message}. Check SOPHIA_API_URL and that Sophia is up.`;
+    case 401:
+      return `Sophia rejected the token: it is wrong, expired or revoked. ${CREATE_TOKEN_HINT}`;
+    case 403:
+      return `Permission denied (403): ${message}. Do not retry; the token never does more than its owner, whose role in this space may be too low (editor to write, space admin to manage).`;
+    case 404:
+      return `Not found (404): ${message}. A page or space you cannot see also answers 404; check the id or key.`;
+    case 409:
+      return `Conflict (409): ${message}.`;
+    case 413:
+      return `Too large (413): ${message}.`;
+    case 429:
+      return 'Sophia is rate limiting this token (429). Wait a minute and try again.';
+    case 503:
+      return `Sophia is not available right now (503): ${message}. Try again in a moment.`;
+    case 400: {
+      const issues = error.issues.length > 0 ? ` (${error.issues.join('; ')})` : '';
+      return `Sophia rejected the request (400): ${message}${issues}.`;
+    }
+    default:
+      return `Sophia answered ${error.status}: ${message}.`;
+  }
+}

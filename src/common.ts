@@ -1,0 +1,62 @@
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import { describeError } from './errors.js';
+import { cap } from './format.js';
+
+export const READ = { readOnlyHint: true, openWorldHint: false } as const;
+export const WRITE = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+} as const;
+/** Import routes answer 200 `created: false` when the source id was already imported. */
+export const IMPORT = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+export type Result = CallToolResult;
+
+/** Runs a tool and turns any failure into a message the AI can act on. */
+export async function run(action: () => Promise<string>): Promise<Result> {
+  try {
+    return { content: [{ type: 'text', text: cap(await action()) }] };
+  } catch (error) {
+    return { content: [{ type: 'text', text: describeError(error) }], isError: true };
+  }
+}
+
+/** For answers that manage their own length (a page body): no extra cut. */
+export async function runRaw(action: () => Promise<string>): Promise<Result> {
+  try {
+    return { content: [{ type: 'text', text: await action() }] };
+  } catch (error) {
+    return { content: [{ type: 'text', text: describeError(error) }], isError: true };
+  }
+}
+
+export const spaceKeySchema = z
+  .string()
+  .trim()
+  .min(2)
+  .max(50)
+  .describe('Space key, e.g. ENG (uppercase letters and digits; see list_spaces).');
+
+export const pageIdSchema = z.uuid().describe('Sophia page id (uuid), from get_page_tree, search_pages or recent_pages.');
+
+export const userIdSchema = z.uuid().describe('Sophia user id (uuid) from import_find_users or import_ensure_user.');
+
+export const isoSchema = z.iso
+  .datetime({ offset: true })
+  .describe('ISO 8601 date-time, e.g. 2023-05-02T10:11:12.000Z.');
+
+export const limitSchema = z.number().int().min(1).max(50).default(10);
+
+/** What the AI needs to know to write Markdown Sophia accepts (kept short on purpose). */
+export const MARKDOWN_GUIDE =
+  'Body = GitHub-flavoured Markdown (tables, task lists, fenced code). Raw HTML is NOT rendered (shown as text), so convert it. ' +
+  'Sophia syntax: files `![name](attachment:<uuid>)`; mentions `@[Name](user:<uuid>)`; panels = blockquote whose first line is `> [!INFO]`, `> [!NOTE]`, `> [!SUCCESS]`, `> [!WARNING]` or `> [!ERROR]`; ' +
+  'internal links `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`; Kanbio ticket keys written as plain text (e.g. KOIN-12; not inside code or links) link automatically. ' +
+  'Links may only point to http(s), mailto, /site-paths or #anchors; images only to attachment:<uuid> or http(s).';
