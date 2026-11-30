@@ -58,5 +58,5 @@ export const limitSchema = z.number().int().min(1).max(50).default(10);
 export const MARKDOWN_GUIDE =
   'Body = GitHub-flavoured Markdown (tables, task lists, fenced code). Raw HTML is NOT rendered (shown as text), so convert it. ' +
   'Sophia syntax: files `![name](attachment:<uuid>)`; mentions `@[Name](user:<uuid>)`; panels = blockquote whose first line is `> [!INFO]`, `> [!NOTE]`, `> [!SUCCESS]`, `> [!WARNING]` or `> [!ERROR]`; ' +
-  'internal links `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`; Kanbio ticket keys written as plain text (e.g. KOIN-12; not inside code or links) link automatically. ' +
+  'internal links `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`; Kanbio ticket keys written as plain text (e.g. PROJ-12; not inside code or links) link automatically. ' +
   'Links may only point to http(s), mailto, /site-paths or #anchors; images only to attachment:<uuid> or http(s).';

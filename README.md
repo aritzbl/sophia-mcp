@@ -103,7 +103,7 @@ Bodies are GitHub-flavoured Markdown. Raw HTML is not rendered. The extras:
 - Mentions: `@[Name](user:<uuid>)` (Sophia user ids).
 - Panels: a blockquote whose first line is `> [!INFO]`, `> [!NOTE]`, `> [!SUCCESS]`, `> [!WARNING]` or `> [!ERROR]`.
 - Internal links: `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`.
-- Ticket keys such as `KOIN-12`, written as plain text (not in code or links), link to Kanbio automatically.
+- Ticket keys such as `PROJ-12`, written as plain text (not in code or links), link to Kanbio automatically.
 - Links may point to `http(s)`, `mailto`, `/site-paths` and `#anchors`; images to `attachment:` or `http(s)`.
 
 ## Migrating Confluence
