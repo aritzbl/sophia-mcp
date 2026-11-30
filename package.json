@@ -5,11 +5,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OWNER/sophia-mcp.git"
+    "url": "git+https://github.com/aritzbl/sophia-mcp.git"
   },
-  "homepage": "https://github.com/OWNER/sophia-mcp#readme",
+  "homepage": "https://github.com/aritzbl/sophia-mcp#readme",
   "bugs": {
-    "url": "https://github.com/OWNER/sophia-mcp/issues"
+    "url": "https://github.com/aritzbl/sophia-mcp/issues"
   },
   "type": "module",
   "bin": {

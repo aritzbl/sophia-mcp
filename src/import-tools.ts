@@ -201,6 +201,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Add a space member (import)',
       description:
         NEEDS +
+        'Only works in a space created with import_create_space (otherwise 403 IMPORT_SPACE_NOT_IMPORTED). ' +
         'Add a person to a space with a role (viewer < editor < admin). If they are already a member their role is NOT changed (created=false).',
       inputSchema: {
         space_key: spaceKeySchema,
@@ -224,6 +225,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Import a page with its history (import)',
       description:
         NEEDS +
+        'Only works in a space created with import_create_space (otherwise 403 IMPORT_SPACE_NOT_IMPORTED). ' +
         'Create a page with its WHOLE history. versions go in chronological order (oldest first): the last one is the current text, the earlier ones become history. Idempotent by source_id (created=false, nothing changes). The page id is deterministic (see import_ids), so you can write internal links to ANY page, imported or not, in one pass: `/sophia/spaces/<KEY>/pages/<id from import_ids>`. Same for files: write `![name](attachment:<id from import_ids>)` and upload later with import_attachment. A 409 IMPORT_ID_TAKEN means the id belongs to something not imported from this source. Parents must exist first (import parents before children). position orders siblings. More than 500 versions (or over ~20 MB of text) are split automatically: the first request creates the page and the rest are appended in order. If a later request fails, the error says how many versions got in: continue with import_page_versions. parent_page_id takes a Sophia id or an already imported Confluence id. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
@@ -281,6 +283,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Add later versions to an imported page (import)',
       description:
         NEEDS +
+        'Only works in a space created with import_create_space (otherwise 403 IMPORT_SPACE_NOT_IMPORTED). ' +
         'Append versions (oldest first) after the page\'s current one, for a second pass, a long history sent in batches, or a final version with corrected links. They must be newer than what the page already has. The last one becomes the current text. Batches above 500 versions or ~20 MB are split automatically. Not idempotent: do not resend a batch that succeeded. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
@@ -315,6 +318,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Import a file onto a page (import)',
       description:
         NEEDS +
+        'Only works in a space created with import_create_space (otherwise 403 IMPORT_SPACE_NOT_IMPORTED). ' +
         'Upload a file to an imported page under the uuid you chose (the one written in the body as `![name](attachment:<uuid>)`; by default derived from source_id, see import_ids). Give exactly one source: path (a local file) or url (downloaded to a temporary file with a size cap; for URLs on ATLASSIAN_SITE_URL it signs in with ATLASSIAN_EMAIL + ATLASSIAN_API_TOKEN, and those credentials are never sent to any other host, redirects included). Idempotent by source_id. Run import_check_page afterwards to find files that are still missing. The server decides the accepted types and says so when it refuses one.',
       inputSchema: {
         page_id: pageIdSchema,
@@ -353,6 +357,7 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Import a comment (import)',
       description:
         NEEDS +
+        'Only works in a space created with import_create_space (otherwise 403 IMPORT_SPACE_NOT_IMPORTED). ' +
         'Create a comment on an imported page with its original author and dates. Idempotent by source_id. Replies use parent_comment_id = the Sophia id, or the Confluence id, of a comment you imported before; the API flattens threads to ONE level: a reply to a reply attaches to the first comment of the thread. Comments cannot carry files. Markdown rules are the same as pages (mentions, ticket keys, links); raw HTML is not rendered.',
       inputSchema: {
         page_id: pageIdSchema,

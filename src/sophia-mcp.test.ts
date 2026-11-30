@@ -123,6 +123,17 @@ describe('API errors as messages for the AI', () => {
     assert.match(describeError(new SophiaApiError(401, 'x', 'API_TOKEN_INVALID')), /"Conectar con IA" in the sidebar/);
   });
 
+  it('explains the space, date and rate-limit rules of the import', () => {
+    assert.match(describeError(new SophiaApiError(403, 'x', 'IMPORT_SPACE_NOT_IMPORTED')), /import_create_space/);
+    const reason = (r: string) => describeError(new SophiaApiError(400, 'x', 'IMPORT_VERSIONS_INVALID', {}, { reason: r }));
+    assert.match(reason('in_future'), /10 minutes in the future/);
+    assert.match(reason('created_after_first_version'), /created_at is later/);
+    assert.match(reason('trashed_before_created'), /earlier than the page created_at/);
+    assert.match(describeError(new SophiaApiError(429, 'x', 'RATE_LIMITED')), /IP.*Wait a few minutes, check/);
+    const future = new SophiaApiError(400, 'bad', 'VALIDATION_FAILED', {}, {}, ['createdAt: must not be in the future']);
+    assert.match(describeError(future), /10 minutes in the future/);
+  });
+
   it('handles tokens, types, ids, network and plain statuses', () => {
     assert.match(describeError(new SophiaApiError(401, 'x', 'API_TOKEN_INVALID')), /expired, revoked/);
     assert.match(describeError(new SophiaApiError(403, 'x', 'API_TOKEN_ROUTE_NOT_ALLOWED')), /web app/);
@@ -312,6 +323,9 @@ describe('Tools, through an MCP client, with a fake API', () => {
       assert.match(text(name), /attachment:<uuid>/);
       assert.match(text(name), /user:<uuid>/);
       assert.match(text(name), /Raw HTML is NOT rendered/);
+    }
+    for (const name of ['import_add_member', 'import_page', 'import_page_versions', 'import_attachment', 'import_comment']) {
+      assert.match(text(name), /IMPORT_SPACE_NOT_IMPORTED/, name);
     }
     assert.match(text('import_comment'), /flattens threads to ONE level/);
   });

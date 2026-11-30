@@ -2,7 +2,7 @@
 # publishing (OIDC): no npm token or secret, and npm adds provenance.
 # The version goes live only after a maintainer approves it with 2FA
 # (Staged Packages on npmjs.com, or `npm stage approve <stage-id>`).
-# Requires the trusted publisher on npmjs.com: repository OWNER/sophia-mcp,
+# Requires the trusted publisher on npmjs.com: repository aritzbl/sophia-mcp,
 # workflow publish.yml, allowed action "npm stage publish".
 name: Publish
 

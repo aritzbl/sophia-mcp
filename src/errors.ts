@@ -96,11 +96,16 @@ export function describeError(error: unknown): string {
         empty: 'the versions list is empty',
         too_many: 'too many versions in one request (at most 500; import_page splits them for you, import_page_versions takes batches of up to 500)',
         not_chronological: 'versions must be in chronological order, oldest first, by authored_at',
+        in_future: 'a date is more than 10 minutes in the future; check authored_at / created_at / trashed.at',
+        created_after_first_version: 'created_at is later than the first version authored_at; the page cannot be created after its own history starts',
+        trashed_before_created: 'trashed.at is earlier than the page created_at',
         before_current: 'these versions are not newer than the page current one: import_page_versions only appends later versions',
       };
       const reason = String(error.details.reason ?? '');
       return `Sophia rejected the versions (400): ${reasons[reason] ?? message}.`;
     }
+    case 'IMPORT_SPACE_NOT_IMPORTED':
+      return 'Permission denied (403): import writes only work in spaces created with import_create_space (mapped as confluence_space). This space was created another way. Create the space with import_create_space, or import into a space that was.';
     case 'IMPORT_LOOKUP_TOO_MANY': {
       const max = Number(error.details.max);
       return `Too many source ids in one lookup (400)${max > 0 ? `: at most ${max}` : ''}. Split them into smaller calls.`;
@@ -115,6 +120,11 @@ export function describeError(error: unknown): string {
       return 'Not found (404): that API token does not exist or is not one of the user.';
     case 'IMPORT_ID_TAKEN':
       return 'That id already belongs to something that was not imported from this source (409), so this is not a retry. Check the source_id and id you sent; import_lookup shows what the source id maps to.';
+    case 'VALIDATION_FAILED':
+      if (error.issues.some((i) => /future|created|trashed/i.test(i))) {
+        return `Sophia rejected the request (400): ${error.issues.join('; ')}. Dates cannot be more than 10 minutes in the future, and created_at cannot be after later dates of the same object.`;
+      }
+      break;
     case 'COMMENT_DELETED':
       return 'That comment was deleted (409), so it cannot take replies.';
     case 'USER_EMAIL_IN_USE':
@@ -135,7 +145,7 @@ export function describeError(error: unknown): string {
     case 413:
       return `Too large (413): ${message}.`;
     case 429:
-      return 'Sophia is rate limiting this token (429). Wait a minute and try again.';
+      return 'Sophia is rate limiting this token (429). Too many requests, or too many invalid tokens came from this IP, which blocks every token request from it for a while. Wait a few minutes, check that SOPHIA_TOKEN is right (not expired or revoked), and try again.';
     case 503:
       return `Sophia is not available right now (503): ${message}. Try again in a moment.`;
     case 400: {

@@ -21,6 +21,10 @@ In Sophia, open **Conectar con IA** in the sidebar (`/connect-ai`) and create a 
 
 A token never does more than its owner can do in Sophia, and you can revoke it at any time.
 
+`import:write` tokens expire in 30 or 90 days, and a password reset of the owner revokes them. To renew,
+create a new one in **Conectar con IA**, put it in `SOPHIA_TOKEN` and restart the client. After many
+invalid tokens from one IP, Sophia answers 429 to every token request from it for a while: wait and check the token.
+
 ## 2. Configure your client
 
 | Variable | Value |
@@ -118,6 +122,11 @@ no mail, no notifications and no per-row audit events.
    basic auth, and those credentials are never sent to any other host, redirects included). The file is
    streamed to a temporary file, checked against the size cap, then reserved, uploaded to storage and completed.
 6. `import_comment`, then `import_check_page` to list files a page references that are not ready.
+
+Import writes (members, pages, versions, files, comments) only work in spaces created with
+`import_create_space`; any other space answers 403 `IMPORT_SPACE_NOT_IMPORTED`. The `/import/*` routes
+accept tokens only, never a web session. Dates may not be more than 10 minutes in the future, and a page
+cannot be created after its first version.
 
 Everything is idempotent by Confluence id: run it again and nothing is duplicated. Comment replies are
 flattened to one level by the API.
