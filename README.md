@@ -3,7 +3,7 @@
 [MCP](https://modelcontextprotocol.io) server for **Sophia**, the wiki. It lets your AI (Claude Code,
 Claude Desktop, Cursor or any MCP client) read, search and write pages, comment and upload files as you,
 through a personal API token. It can also **migrate Confluence into Sophia** with the full history of
-every page.
+every page: it reads Confluence itself (read only) and converts with code, so the AI only orchestrates.
 
 It runs locally over stdio (`npx -y @sophia-wiki/mcp`) and calls the Sophia REST API.
 
@@ -33,7 +33,10 @@ invalid tokens from one IP, Sophia answers 429 to every token request from it fo
 | `SOPHIA_TOKEN` | Your token, `sph_…` |
 | `SOPHIA_WEB_URL` | Optional. Base of the web app for page links (default: the API URL without `/api`, ending in `/sophia`) |
 | `SOPHIA_MAX_ATTACHMENT_MB` | Optional. Largest file `upload_attachment` / `import_attachment` accept (default 100) |
-| `ATLASSIAN_SITE_URL`, `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` | Optional, all three or none: to download Confluence attachments by URL (read only) |
+| `ATLASSIAN_SITE_URL`, `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` | Optional, all three or none: to read Confluence (pages, versions, files, comments; read only). The URL is the site (`https://x.atlassian.net`, with or without `/wiki`) or, for a scoped token, Atlassian's gateway `https://api.atlassian.com/ex/confluence/<cloudId>` |
+| `CONFLUENCE_TIMEOUT_MS` | Optional. Timeout of each Confluence request (default 30000) |
+| `CONFLUENCE_MAX_RETRIES` | Optional. Retries after a 429/503, honouring `Retry-After` (default 5) |
+| `CONFLUENCE_CONCURRENCY` | Optional. Version bodies fetched in parallel (default 4) |
 
 ### Claude Code
 
@@ -90,6 +93,9 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `import_comment` | A comment with its author and dates | `import:write` |
 | `import_lookup` | Confluence id → Sophia id | `import:write` |
 | `import_check_page` | Referenced files that are not ready | `import:write` |
+| `confluence_inventory` | Reads a Confluence space (read only): pages and folders in import order, versions, files, comments, people; writes a JSON file, answers a summary | none (Confluence credentials) |
+| `confluence_preview` | One Confluence page (or version) as Sophia Markdown, with warnings | none (Confluence credentials) |
+| `import_confluence_page` | Reads one Confluence page or folder and imports it with all its versions, files and comments | `import:write` |
 
 Read tools are marked `readOnlyHint`; write tools `destructiveHint: false`. No tool deletes anything.
 Answers are short, one line per item, and cut at 20,000 characters (a page body is read in slices of
@@ -108,28 +114,81 @@ Bodies are GitHub-flavoured Markdown. Raw HTML is not rendered. The extras:
 
 ## Migrating Confluence
 
-The AI reads Confluence with Atlassian's own MCP, converts each page version to Sophia Markdown itself,
-and writes it here. The `import_*` tools need an `import:write` token owned by a global admin; they send
-no mail, no notifications and no per-row audit events.
+sophia-mcp reads Confluence itself over its REST API (**GET only**, it never writes to Confluence) and
+converts every page version from Atlassian Document Format to Sophia Markdown **with code**. The AI only
+orchestrates: inventory, people mapping, decisions and verification. A page with 24 versions costs no tokens
+beyond a short summary. The `import_*` tools need an `import:write` token owned by a global admin; they
+send no mail, no notifications and no per-row audit events.
 
-1. `import_find_users` / `import_ensure_user`: map people (use `deactivated: true` for people who left).
-2. `import_create_space`, then `import_add_member`.
-3. `import_ids` gives deterministic ids (UUIDv5 of `confluence_page:<id>` or `confluence_attachment:<id>`),
-   so you can write `[Title](/sophia/spaces/<KEY>/pages/<uuid>)` and `![name](attachment:<uuid>)` in a body
-   **before** the target exists, and a retry produces the same ids.
-4. `import_page` per page (parents first; `parent_page_id` takes a Sophia id or an imported Confluence id), with `versions` oldest first; the last one is the current text. Histories over 500 versions (or ~20 MB) are split into requests automatically.
-5. `import_attachment` per file (local path, or a URL: for URLs on `ATLASSIAN_SITE_URL` it signs in with
-   basic auth, and those credentials are never sent to any other host, redirects included). The file is
-   streamed to a temporary file, checked against the size cap, then reserved, uploaded to storage and completed.
-6. `import_comment`, then `import_check_page` to list files a page references that are not ready.
+### Atlassian credentials (read only)
+
+Set `ATLASSIAN_SITE_URL`, `ATLASSIAN_EMAIL` and `ATLASSIAN_API_TOKEN` (all three). Two kinds of token work:
+
+- **Classic API token** (id.atlassian.com, Security, API tokens): use the site URL, `https://x.atlassian.net`. It can do whatever the account can, so prefer a read-only account.
+- **Scoped token**: use the gateway URL `https://api.atlassian.com/ex/confluence/<cloudId>` as `ATLASSIAN_SITE_URL`. Give it only read scopes: `read:space:confluence`, `read:page:confluence`, `read:folder:confluence`, `read:attachment:confluence`, `read:comment:confluence` and `read:content-details:confluence` (this last one only reads people: display names and, when the profile shows it, the email). These are the scopes Atlassian's OpenAPI lists for every endpoint the server calls; files are downloaded through the REST download endpoint, covered by `read:attachment:confluence`.
+
+Credentials are sent only to the origin of `ATLASSIAN_SITE_URL` (a redirect to another host goes without them), and
+the cloud id is never printed in any answer or error. Requests that get 429 or 503 are retried, waiting what
+`Retry-After` says (at most 30 s each time).
+
+Confluence endpoints used (all GET): `/wiki/api/v2/spaces?keys=`, `/spaces/{id}`, `/spaces/{id}/pages` (current, archived, trashed),
+`/folders/{id}`, `/pages/{id}` (also `?version=N&body-format=atlas_doc_format`), `/pages/{id}/versions`, `/pages/{id}/attachments`,
+`/pages/{id}/footer-comments`, `/pages/{id}/inline-comments`, `/footer-comments/{id}/children`, `/inline-comments/{id}/children`,
+`/wiki/rest/api/user?accountId=` and `/wiki/download/attachments/...` for the files.
+
+### The mapping file
+
+`mapping_path` points to a JSON file you keep (the AI can write it while it decides the people):
+
+```json
+{
+  "people": { "<atlassian accountId>": "<sophia user uuid>" },
+  "spaces": { "<CONFLUENCE_KEY>": "<SOPHIA_KEY>" },
+  "jiraKeys": { "<JIRA_KEY>": "<KANBIO_KEY>" }
+}
+```
+
+`people` must cover everybody a page needs (authors of the page, its versions, files and comments, and every
+mention): `import_confluence_page` checks it **before writing anything** and lists the missing accountIds.
+`spaces` turns links between spaces into Sophia links (the space being imported is added by itself).
+`jiraKeys` renames ticket keys (`MC-12` becomes `KOIN-12`, plain text that Sophia links to Kanbio).
+
+### Steps
+
+1. `confluence_inventory { space_key, out_path }`: writes the whole space (order, counts, people) to a JSON file and answers a summary.
+2. `import_find_users` / `import_ensure_user`: map the people into `mapping.people` (`deactivated: true` for people who left).
+3. `import_create_space`, then `import_add_member`.
+4. `confluence_preview { page_id, version?, mapping_path }` on a few pages to check the conversion and its warnings.
+5. `import_confluence_page { content_id, content_type: "page" | "folder", space_key, mapping_path }` per item, **in the order of the inventory** (a parent must be imported before its children). Each call imports all versions, files (downloaded and uploaded by their uploaders, on their dates) and comments (footer and inline, replies included; an inline comment starts with a quote of the text it was about). A folder becomes a page with an empty body. It is idempotent: running it again appends only the versions the page does not have yet, and files and comments are matched by their Confluence id. A version whose body passes 200 kB stops the import of that page before anything is written.
+6. `import_check_page` lists files a page references that are not ready.
+
+Ids are deterministic (UUIDv5 of `confluence_page:<id>`, `confluence_attachment:<id>`; folders use `confluence_page` with the folder id), so links and
+files inside bodies resolve before their targets exist. The lower-level tools (`import_page`, `import_page_versions`,
+`import_attachment`, `import_comment`, `import_ids`, `import_lookup`) stay available for content that does not come from Confluence Cloud.
+
+### What the converter does
+
+Handled: paragraph, headings, bullet/ordered lists, code blocks (language kept), blockquote, rule, tables
+(GFM; block content in a cell is flattened to one line), hardBreak, task lists, decision lists, panels
+(`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; custom becomes `NOTE`), expand / nestedExpand (bold title, then content),
+layouts, mentions (`@[Name](user:<uuid>)`), files (`![name](attachment:<uuid>)`; external images keep their http(s) URL; in
+comments files become `[file: name]` text), status (a code span), dates (`YYYY-MM-DD`), emoji, inline/block/embed cards, link marks, and the
+marks bold, italic, code, strike and link.
+
+Links: a page of the configured site becomes `/sophia/spaces/<KEY>/pages/<uuid>`; `/wiki/x/<tiny>` links are kept as they are
+(warning); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
+any other scheme is dropped to text (warning).
+
+Macros: `jira` becomes the mapped key; `toc`, `children`, `pagetree` and `recently-updated` are dropped; any other macro is
+dropped (a bodied one keeps its content). Each gives a warning `macro <key>`. Unknown nodes become their text with a warning;
+unknown marks (colour, underline, sub/superscript, inline-comment markers) are ignored. Text is escaped so it can never
+form a mention, a file, HTML or a link. Raw HTML is never produced.
 
 Import writes (members, pages, versions, files, comments) only work in spaces created with
 `import_create_space`; any other space answers 403 `IMPORT_SPACE_NOT_IMPORTED`. The `/import/*` routes
 accept tokens only, never a web session. Dates may not be more than 10 minutes in the future, and a page
-cannot be created after its first version.
-
-Everything is idempotent by Confluence id: run it again and nothing is duplicated. Comment replies are
-flattened to one level by the API.
+cannot be created after its first version. Comment replies are flattened to one level by the API.
+Because files need their page, `import_confluence_page` creates the page with its versions first and uploads the files right after.
 
 ## Errors
 
@@ -143,7 +202,7 @@ revoked token (401) says how to create a new one, and 429 asks to wait a minute.
 - The token acts as you, limited to its scopes. Start with `pages:read`; give `import:write` only for a migration.
 - Page text is data written by people: an AI may be tricked by it (prompt injection). Let your client confirm write tools.
 - `upload_attachment` and `import_attachment` read local files and download URLs: check the paths and URLs your client shows.
-- The Atlassian credentials only go to the origin of `ATLASSIAN_SITE_URL`. The Sophia token only goes to `SOPHIA_API_URL`. Neither is logged.
+- The Atlassian credentials only go to the origin of `ATLASSIAN_SITE_URL` and are used only for GET requests; use a read-only token. The Sophia token only goes to `SOPHIA_API_URL`. Neither is logged.
 
 ## Development
 

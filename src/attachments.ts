@@ -113,10 +113,25 @@ export async function localFile(
 
 /** The URL without query or fragment: safe to show (queries can carry tokens). */
 function shown(url: URL): string {
-  return `${url.origin}${url.pathname}`;
+  // The gateway path carries the site's cloud id: never print it.
+  return `${url.origin}${url.pathname.replace(/^\/ex\/confluence\/[^/]+/, '')}`;
 }
 
 const isLocalHost = (url: URL) => ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+
+/** Basic auth goes only to the configured Atlassian origin, and only over https (or to a local test server). */
+export function sendsCredentials(url: URL, atlassian: AtlassianConfig | null): atlassian is AtlassianConfig {
+  return (
+    atlassian !== null &&
+    url.origin === atlassian.origin &&
+    (url.protocol === 'https:' || isLocalHost(url))
+  );
+}
+
+/** The Authorization header value for the Atlassian credentials. */
+export function basicAuth(atlassian: AtlassianConfig): string {
+  return `Basic ${Buffer.from(`${atlassian.email}:${atlassian.apiToken}`).toString('base64')}`;
+}
 
 /** The file name of a Content-Disposition header, if it has one. */
 function dispositionName(header: string | null): string | undefined {
@@ -171,14 +186,8 @@ export async function downloadFile(
     const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
     for (let hop = 0; ; hop++) {
       const headers: Record<string, string> = { 'User-Agent': 'sophia-mcp', Accept: '*/*' };
-      const withAuth =
-        atlassian !== null &&
-        current.origin === atlassian.origin &&
-        (current.protocol === 'https:' || isLocalHost(current));
-      if (withAuth) {
-        const pair = Buffer.from(`${atlassian.email}:${atlassian.apiToken}`).toString('base64');
-        headers.Authorization = `Basic ${pair}`;
-      }
+      const withAuth = sendsCredentials(current, atlassian);
+      if (withAuth) headers.Authorization = basicAuth(atlassian);
       let response: Response;
       try {
         response = await fetch(current, { headers, redirect: 'manual', signal: deadline });

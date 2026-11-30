@@ -1,0 +1,452 @@
+import { basicAuth, sendsCredentials } from './attachments.js';
+import type { AtlassianConfig } from './client.js';
+import { ToolInputError } from './sophia.js';
+
+/**
+ * Read-only client for the Confluence Cloud REST API (v2, plus v1 for user
+ * names). It only ever sends GET: there is no method to write. Credentials
+ * (basic auth) go only to the configured origin; a redirect to anywhere else
+ * is followed without them. Neither the cloud id nor the full base is ever
+ * printed: errors show the host and the API path only.
+ */
+
+const MAX_REDIRECTS = 5;
+const MAX_WAIT_MS = 30_000;
+const PAGE_LIMIT = 250;
+
+/** A Confluence request failed. Extends ToolInputError so the tools print the message as is. */
+export class ConfluenceError extends ToolInputError {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+export interface CfSpace {
+  id: string;
+  key: string;
+  name: string;
+}
+
+export interface CfVersionRef {
+  number: number;
+  authorId?: string;
+  createdAt?: string;
+  message?: string;
+}
+
+/** A page or a folder as listed in a space. */
+export interface CfNode {
+  id: string;
+  type: 'page' | 'folder';
+  title: string;
+  parentId: string | null;
+  parentType: string | null;
+  authorId?: string;
+  createdAt?: string;
+  version?: CfVersionRef;
+}
+
+export interface CfPageInfo {
+  id: string;
+  title: string;
+  spaceId: string;
+  version: CfVersionRef;
+  authorId?: string;
+  createdAt?: string;
+  parentId: string | null;
+  parentType: string | null;
+}
+
+export interface CfPageVersion {
+  title: string;
+  /** ADF as a JSON string, or '' when the version has no body. */
+  adf: string;
+}
+
+export interface CfAttachment {
+  id: string;
+  title: string;
+  mediaType: string;
+  fileSize: number;
+  fileId: string;
+  downloadLink: string;
+  createdAt?: string;
+  authorId?: string;
+}
+
+export interface CfComment {
+  id: string;
+  kind: 'footer' | 'inline';
+  parentId: string | null;
+  authorId?: string;
+  createdAt?: string;
+  adf: string;
+  /** Inline comments: the text of the page they were anchored to. */
+  selection?: string;
+  resolved?: boolean;
+}
+
+export interface CfUser {
+  accountId: string;
+  displayName: string | null;
+  email: string | null;
+}
+
+type Json = Record<string, unknown>;
+
+const record = (value: unknown): Json =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
+const str = (value: unknown): string | undefined =>
+  typeof value === 'string' && value ? value : undefined;
+const text = (value: unknown): string => (value === undefined || value === null ? '' : String(value));
+
+/** Runs `work` on every item, at most `limit` at a time, keeping the order of the results. */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await work(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return results;
+}
+
+export class ConfluenceClient {
+  /** Origins of the site learned from the API itself (the gateway hides the site host). */
+  readonly siteOrigins = new Set<string>();
+  private readonly base: string;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  readonly concurrency: number;
+
+  constructor(
+    private readonly config: AtlassianConfig,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+  ) {
+    this.base = `${config.origin}${config.basePath ?? ''}`;
+    this.timeoutMs = config.timeoutMs ?? 30_000;
+    this.maxRetries = config.maxRetries ?? 5;
+    this.concurrency = config.concurrency ?? 4;
+    this.siteOrigins.add(config.origin);
+  }
+
+  // ---- generic GET ----
+
+  private url(api: 'v2' | 'v1', path: string, query: Record<string, string | number | undefined> = {}): URL {
+    const url = new URL(`${this.base}/wiki/${api === 'v2' ? 'api/v2' : 'rest/api'}${path}`);
+    for (const [name, value] of Object.entries(query)) {
+      if (value !== undefined) url.searchParams.set(name, String(value));
+    }
+    return url;
+  }
+
+  /** The path of a request without the base (which may carry the cloud id) or the query. */
+  private shown(url: URL): string {
+    const path = url.pathname.startsWith(this.config.basePath ?? '\0') ? url.pathname.slice((this.config.basePath ?? '').length) : url.pathname;
+    return `${url.host}${path}`;
+  }
+
+  private async get(first: URL): Promise<Json> {
+    for (let attempt = 0; ; attempt++) {
+      const response = await this.fetchFollowing(first);
+      if ((response.status === 429 || response.status === 503) && attempt < this.maxRetries) {
+        await response.body?.cancel();
+        await this.sleep(this.waitMs(response, attempt));
+        continue;
+      }
+      const body = await response.text();
+      if (!response.ok) throw this.failure(response.status, first);
+      try {
+        const json = record(JSON.parse(body));
+        const base = str(record(json._links).base);
+        if (base) {
+          try {
+            this.siteOrigins.add(new URL(base).origin);
+          } catch {
+            /* not a URL: ignore */
+          }
+        }
+        return json;
+      } catch {
+        throw new ConfluenceError(`Confluence answered something that is not JSON for GET ${this.shown(first)}. Check ATLASSIAN_SITE_URL.`, response.status);
+      }
+    }
+  }
+
+  /** One GET, following redirects by hand so credentials never leave the configured origin. */
+  private async fetchFollowing(first: URL): Promise<Response> {
+    let current = first;
+    for (let hop = 0; ; hop++) {
+      const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': 'sophia-mcp' };
+      if (sendsCredentials(current, this.config)) headers.Authorization = basicAuth(this.config);
+      let response: Response;
+      try {
+        response = await fetch(current, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ConfluenceError(
+          `Could not reach Confluence at ${current.host} (${reason}). Check ATLASSIAN_SITE_URL and the network, or raise CONFLUENCE_TIMEOUT_MS.`,
+          0,
+        );
+      }
+      const location = response.headers.get('location');
+      if (response.status >= 300 && response.status < 400 && location) {
+        await response.body?.cancel();
+        if (hop >= MAX_REDIRECTS) throw new ConfluenceError(`Too many redirects from ${this.shown(first)}.`, response.status);
+        current = new URL(location, current);
+        if (current.protocol !== 'http:' && current.protocol !== 'https:') {
+          throw new ConfluenceError('Confluence redirected to a URL that is not http(s).', response.status);
+        }
+        continue;
+      }
+      return response;
+    }
+  }
+
+  private waitMs(response: Response, attempt: number): number {
+    const asked = Number(response.headers.get('retry-after'));
+    const wait = Number.isFinite(asked) && asked >= 0 && response.headers.has('retry-after') ? asked * 1000 : 1000 * 2 ** attempt;
+    return Math.min(wait, MAX_WAIT_MS);
+  }
+
+  private failure(status: number, url: URL): ConfluenceError {
+    const what = `GET ${this.shown(url)}`;
+    switch (status) {
+      case 401:
+        return new ConfluenceError(
+          `Confluence rejected the credentials (401) at ${url.host}. Check ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN (an Atlassian API token, not a password). A scoped token needs the api.atlassian.com gateway URL in ATLASSIAN_SITE_URL.`,
+          status,
+        );
+      case 403:
+        return new ConfluenceError(
+          `Confluence denied ${what} (403): the token lacks a read scope for this (see the README for the scopes) or the account cannot see it. Do not retry.`,
+          status,
+        );
+      case 404:
+        return new ConfluenceError(`Not found in Confluence (404): ${what}. The id may be wrong, deleted, or hidden from this account.`, status);
+      case 429:
+        return new ConfluenceError(`Confluence is rate limiting this account (429) and ${this.maxRetries} retries were not enough. Wait a few minutes, or lower CONFLUENCE_CONCURRENCY.`, status);
+      case 503:
+        return new ConfluenceError(`Confluence is not available (503) for ${what}. Try again in a moment.`, status);
+      default:
+        return new ConfluenceError(`Confluence answered ${status} for ${what}.`, status);
+    }
+  }
+
+  /** Where `_links.next` points, always on the configured origin (never a link to somewhere else). */
+  private next(link: string): URL {
+    const url = new URL(link, this.config.origin);
+    if (url.origin !== this.config.origin) {
+      throw new ConfluenceError(
+        `Confluence paginated to another host (${url.host}); refusing to follow it with credentials.`,
+        0,
+      );
+    }
+    // Relative links are rooted at the site: put /wiki and the gateway prefix back when missing.
+    if (!/^https?:/i.test(link)) {
+      const prefix = this.config.basePath ?? '';
+      let path =
+        url.pathname.startsWith('/wiki/') || url.pathname.startsWith(`${prefix}/wiki/`)
+          ? url.pathname
+          : `/wiki${url.pathname}`;
+      if (prefix && !path.startsWith(`${prefix}/`)) path = `${prefix}${path}`;
+      url.pathname = path;
+    }
+    return url;
+  }
+
+  private async list(first: URL): Promise<Json[]> {
+    const all: Json[] = [];
+    let url: URL | null = first;
+    while (url) {
+      const page = await this.get(url);
+      all.push(...(Array.isArray(page.results) ? page.results.map(record) : []));
+      const next = str(record(page._links).next);
+      url = next ? this.next(next) : null;
+    }
+    return all;
+  }
+
+  // ---- spaces and the tree ----
+
+  async space(key: string): Promise<CfSpace> {
+    const [found] = await this.list(this.url('v2', '/spaces', { keys: key, limit: 1 }));
+    if (!found) throw new ToolInputError(`Confluence space "${key}" was not found, or this account cannot see it. Check the key (it is case sensitive).`);
+    return { id: text(found.id), key: text(found.key), name: text(found.name) };
+  }
+
+  async spacePages(spaceId: string, status: 'current' | 'archived' | 'trashed' = 'current'): Promise<CfNode[]> {
+    const rows = await this.list(this.url('v2', `/spaces/${enc(spaceId)}/pages`, { status, limit: PAGE_LIMIT }));
+    return rows.map((row) => node(row, 'page'));
+  }
+
+  async folder(id: string): Promise<CfNode> {
+    return node(await this.get(this.url('v2', `/folders/${enc(id)}`)), 'folder');
+  }
+
+  // ---- one page ----
+
+  async page(id: string): Promise<CfPageInfo> {
+    const row = await this.get(this.url('v2', `/pages/${enc(id)}`));
+    return {
+      id: text(row.id),
+      title: text(row.title),
+      spaceId: text(row.spaceId),
+      version: versionRef(row.version),
+      authorId: str(row.authorId),
+      createdAt: str(row.createdAt),
+      parentId: str(row.parentId) ?? null,
+      parentType: str(row.parentType) ?? null,
+    };
+  }
+
+  async spaceKeyOf(spaceId: string): Promise<string> {
+    const row = await this.get(this.url('v2', `/spaces/${enc(spaceId)}`));
+    return text(row.key);
+  }
+
+  /** Every version of a page, oldest first. */
+  async versions(pageId: string): Promise<CfVersionRef[]> {
+    const rows = await this.list(this.url('v2', `/pages/${enc(pageId)}/versions`, { limit: PAGE_LIMIT }));
+    return rows.map(versionRef).sort((a, b) => a.number - b.number);
+  }
+
+  /** The title and ADF body of one version (the current one when `version` is left out). */
+  async pageVersion(pageId: string, version?: number): Promise<CfPageVersion> {
+    const row = await this.get(this.url('v2', `/pages/${enc(pageId)}`, { version, 'body-format': 'atlas_doc_format' }));
+    return { title: text(row.title), adf: bodyOf(row.body) };
+  }
+
+  async attachments(pageId: string): Promise<CfAttachment[]> {
+    const rows = await this.list(this.url('v2', `/pages/${enc(pageId)}/attachments`, { limit: PAGE_LIMIT }));
+    return rows.map((row) => ({
+      id: text(row.id),
+      title: text(row.title),
+      mediaType: text(row.mediaType) || 'application/octet-stream',
+      fileSize: Number(row.fileSize) || 0,
+      fileId: text(row.fileId),
+      downloadLink: text(row.downloadLink),
+      createdAt: str(row.createdAt) ?? str(record(row.version).createdAt),
+      authorId: str(record(row.version).authorId),
+    }));
+  }
+
+  /**
+   * The URL to download the current file of an attachment, on the configured origin. It is the REST
+   * download endpoint (scope `read:attachment:confluence`), not the attachment's `downloadLink`: that one
+   * is a site path, which the api.atlassian.com gateway of scoped tokens does not serve.
+   */
+  downloadUrl(pageId: string, attachmentId: string): string {
+    return `${this.base}/wiki/rest/api/content/${enc(pageId)}/child/attachment/${enc(attachmentId)}/download`;
+  }
+
+  /** Footer comments with all their replies (children, recursively), oldest first within a thread. */
+  async footerComments(pageId: string): Promise<CfComment[]> {
+    const roots = await this.list(this.url('v2', `/pages/${enc(pageId)}/footer-comments`, { 'body-format': 'atlas_doc_format', limit: PAGE_LIMIT }));
+    return this.withReplies(roots, 'footer');
+  }
+
+  /** Inline comments, open and resolved, with their replies. */
+  async inlineComments(pageId: string): Promise<CfComment[]> {
+    const roots = await this.list(
+      this.url('v2', `/pages/${enc(pageId)}/inline-comments`, {
+        'body-format': 'atlas_doc_format',
+        'resolution-status': 'open,reopened,resolved,dangling',
+        limit: PAGE_LIMIT,
+      }),
+    );
+    return this.withReplies(roots, 'inline');
+  }
+
+  private async withReplies(roots: Json[], kind: 'footer' | 'inline'): Promise<CfComment[]> {
+    const out: CfComment[] = [];
+    const seen = new Set<string>();
+    const visit = async (row: Json, parentId: string | null, depth: number) => {
+      const id = text(row.id);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      out.push(comment(row, kind, parentId));
+      if (depth > 50) return;
+      const children = await this.list(
+        this.url('v2', `/${kind}-comments/${enc(id)}/children`, { 'body-format': 'atlas_doc_format', limit: PAGE_LIMIT }),
+      );
+      for (const child of children) await visit(child, id, depth + 1);
+    };
+    for (const root of roots) await visit(root, str(root.parentCommentId) ?? null, 0);
+    return out;
+  }
+
+  /** Display name and (when the profile shows it) email. Null name when the account cannot be read. */
+  async user(accountId: string): Promise<CfUser> {
+    try {
+      const row = await this.get(this.url('v1', '/user', { accountId }));
+      return {
+        accountId,
+        displayName: str(row.displayName) ?? str(row.publicName) ?? null,
+        email: str(row.email) ?? null,
+      };
+    } catch (error) {
+      if (error instanceof ConfluenceError && [400, 403, 404].includes(error.status)) {
+        return { accountId, displayName: null, email: null };
+      }
+      throw error;
+    }
+  }
+}
+
+const enc = encodeURIComponent;
+
+function versionRef(value: unknown): CfVersionRef {
+  const row = record(value);
+  return { number: Number(row.number) || 0, authorId: str(row.authorId), createdAt: str(row.createdAt), message: str(row.message) };
+}
+
+function node(row: Json, type: 'page' | 'folder'): CfNode {
+  return {
+    id: text(row.id),
+    type,
+    title: text(row.title),
+    parentId: str(row.parentId) ?? null,
+    parentType: str(row.parentType) ?? null,
+    authorId: str(row.authorId),
+    createdAt: str(row.createdAt),
+    version: row.version ? versionRef(row.version) : undefined,
+  };
+}
+
+/** The ADF JSON string of a `body` object (representation atlas_doc_format). */
+function bodyOf(body: unknown): string {
+  const value = record(record(body).atlas_doc_format).value;
+  return typeof value === 'string' ? value : value && typeof value === 'object' ? JSON.stringify(value) : '';
+}
+
+function comment(row: Json, kind: 'footer' | 'inline', parentId: string | null): CfComment {
+  const version = record(row.version);
+  const props = record(row.properties);
+  const status = str(row.resolutionStatus);
+  return {
+    id: text(row.id),
+    kind,
+    parentId,
+    authorId: str(version.authorId) ?? str(row.authorId),
+    createdAt: str(row.createdAt) ?? str(version.createdAt),
+    adf: bodyOf(row.body),
+    selection: kind === 'inline' ? str(props.inlineOriginalSelection) : undefined,
+    resolved: kind === 'inline' ? status === 'resolved' : undefined,
+  };
+}
