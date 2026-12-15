@@ -1,4 +1,5 @@
 import { attachmentToken } from './attachments.js';
+import { emojiOfNode } from './emoji.js';
 import { importId } from './ids.js';
 import { pagePath } from './sophia.js';
 
@@ -30,6 +31,8 @@ export interface AdfContext {
   jiraKeys: Readonly<Record<string, string>>;
   /** Sophia key of the space being converted: used for links that do not say their space. */
   currentSpaceKey?: string;
+  /** Confluence page id → its title, the text of a link card to that page (fetched by the importer). */
+  pageTitles?: ReadonlyMap<string, string>;
 }
 
 export interface AdfResult {
@@ -147,7 +150,7 @@ const quote = (text: string) =>
 // ------------------------------------------------------------------- links ----
 
 type LinkTarget =
-  | { kind: 'url'; href: string; title?: string }
+  | { kind: 'url'; href: string; title?: string; pageId?: string }
   | { kind: 'jira'; original: string; mapped: string }
   | { kind: 'none' };
 
@@ -226,7 +229,7 @@ class Renderer {
         this.warn(`space unmapped: ${confluenceKey}`);
         return { kind: 'url', href: value };
       }
-      return { kind: 'url', href: pagePath(spaceKey, importId('confluence_page', pageId)), title: decodeSlug(slug) };
+      return { kind: 'url', href: pagePath(spaceKey, importId('confluence_page', pageId)), title: decodeSlug(slug), pageId };
     }
     const viewed = url.pathname === '/wiki/pages/viewpage.action' ? url.searchParams.get('pageId') : null;
     if (viewed && /^\d+$/.test(viewed)) {
@@ -235,7 +238,7 @@ class Renderer {
         return { kind: 'url', href: value };
       }
       this.warn(`link space assumed: page ${viewed}`);
-      return { kind: 'url', href: pagePath(this.ctx.currentSpaceKey, importId('confluence_page', viewed)) };
+      return { kind: 'url', href: pagePath(this.ctx.currentSpaceKey, importId('confluence_page', viewed)), pageId: viewed };
     }
     if (url.pathname.startsWith('/wiki/x/')) {
       this.warn(`tiny link: ${hrefOf(value).slice(0, 80)}`);
@@ -253,7 +256,9 @@ class Renderer {
     if (target.kind === 'jira') return escapeText(target.mapped);
     const internal = target.href.startsWith('/sophia/');
     const label = internal
-      ? target.title ?? `page ${target.href.split('/').pop()?.slice(0, 8) ?? ''}`
+      ? (target.pageId ? this.ctx.pageTitles?.get(target.pageId) : undefined) ??
+        target.title ??
+        `page ${target.href.split('/').pop()?.slice(0, 8) ?? ''}`
       : raw;
     return `[${escapeText(label)}](${hrefOf(target.href)})`;
   }
@@ -506,7 +511,10 @@ class Renderer {
       case 'mention':
         return this.mention(attrs);
       case 'emoji':
-        return escapeText(String(attrs.text ?? attrs.shortName ?? ''));
+      {
+        const emoji = emojiOfNode(attrs);
+        return emoji.literal ? emoji.text : escapeText(emoji.text);
+      }
       case 'date': {
         const ms = Number(attrs.timestamp);
         return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '';
@@ -616,6 +624,37 @@ export function adfAccountIds(doc: unknown, onlyWithoutText = false): Set<string
       const id = node.attrs?.id;
       const named = String(node.attrs?.text ?? '').replace(/^@/, '').trim() !== '';
       if (typeof id === 'string' && id && id !== 'all' && id !== 'here' && !(onlyWithoutText && named)) ids.add(id);
+    }
+    for (const child of node.content ?? []) walk(child, depth + 1);
+  };
+  walk(parseAdf(doc), 0);
+  return ids;
+}
+
+/**
+ * Ids of the Confluence pages that link cards (inlineCard, blockCard, embedCard) of a document point to,
+ * on the given site origins: the importer fetches their titles to use them as the link text.
+ */
+export function adfCardPageIds(doc: unknown, siteOrigins: readonly string[]): Set<string> {
+  const ids = new Set<string>();
+  const origins = siteOrigins.map((origin) => origin.toLowerCase());
+  const walk = (node: AdfNode | null | undefined, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 500) return;
+    if (node.type === 'inlineCard' || node.type === 'blockCard' || node.type === 'embedCard') {
+      const attrs = node.attrs ?? {};
+      const data = attrs.data as { url?: unknown } | undefined;
+      const raw = typeof attrs.url === 'string' ? attrs.url : typeof data?.url === 'string' ? data.url : '';
+      try {
+        const url = new URL(raw.trim());
+        if (origins.includes(url.origin.toLowerCase())) {
+          const page = PAGE_URL.exec(url.pathname);
+          const viewed = url.pathname === '/wiki/pages/viewpage.action' ? url.searchParams.get('pageId') : null;
+          const id = page?.[2] ?? (viewed && /^\d+$/.test(viewed) ? viewed : undefined);
+          if (id) ids.add(id);
+        }
+      } catch {
+        /* not a URL: the converter warns about it */
+      }
     }
     for (const child of node.content ?? []) walk(child, depth + 1);
   };

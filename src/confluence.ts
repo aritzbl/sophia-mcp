@@ -32,6 +32,16 @@ export interface CfSpace {
   homepageId: string;
 }
 
+/** A space with its logo (v2 `include-icon=true`). */
+export interface CfSpaceDetail {
+  id: string;
+  key: string;
+  type: string;
+  homepageId: string;
+  /** Path (or URL) of the space logo; undefined when the space reports none. */
+  iconPath?: string;
+}
+
 export interface CfVersionRef {
   number: number;
   authorId?: string;
@@ -60,6 +70,8 @@ export interface CfPageInfo {
   createdAt?: string;
   parentId: string | null;
   parentType: string | null;
+  /** The cover of the page as v2 page metadata reports it (`headerImage`), when it does. */
+  headerImage?: { fileId?: string; position?: unknown };
 }
 
 export interface CfPageVersion {
@@ -123,6 +135,7 @@ export async function mapLimit<T, R>(
   return results;
 }
 
+export const TITLE_CACHE_MAX = 5000;
 const RETRY_STATUS = new Set([429, 502, 503, 504]);
 
 export class ConfluenceClient {
@@ -136,6 +149,8 @@ export class ConfluenceClient {
   constructor(
     private readonly config: AtlassianConfig,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+    /** Page titles (null: the page is not there), shared by every client of the process. */
+    private readonly titleCache: Map<string, string | null> = new Map(),
   ) {
     this.base = `${config.origin}${config.basePath ?? ''}`;
     this.timeoutMs = config.timeoutMs ?? 30_000;
@@ -333,6 +348,52 @@ export class ConfluenceClient {
       createdAt: str(row.createdAt),
       parentId: str(row.parentId) ?? null,
       parentType: str(row.parentType) ?? null,
+      headerImage: headerImageOf(row),
+    };
+  }
+
+  /** The value of one page property (v2), or undefined when the page does not have it. */
+  async property(pageId: string, key: string): Promise<unknown> {
+    const rows = await this.list(this.url('v2', `/pages/${enc(pageId)}/properties`, { key, limit: 25 }));
+    const found = rows.find((row) => row.key === key);
+    return found ? found.value : undefined;
+  }
+
+  /**
+   * The title of a page (undefined when it does not exist). Successes and 404s are cached for the life of the
+   * process (at most ${TITLE_CACHE_MAX} entries); any other error is thrown and not cached.
+   */
+  async pageTitle(id: string): Promise<string | undefined> {
+    const known = this.titleCache.get(id);
+    if (known !== undefined) return known ?? undefined;
+    try {
+      const title = str((await this.get(this.url('v2', `/pages/${enc(id)}`))).title);
+      this.remember(id, title ?? null);
+      return title;
+    } catch (error) {
+      if (error instanceof ConfluenceError && error.status === 404) {
+        this.remember(id, null);
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private remember(id: string, title: string | null): void {
+    if (this.titleCache.size >= TITLE_CACHE_MAX) this.titleCache.delete(this.titleCache.keys().next().value as string);
+    this.titleCache.set(id, title);
+  }
+
+  /** A space with its logo path. */
+  async spaceDetail(spaceId: string): Promise<CfSpaceDetail> {
+    const row = await this.get(this.url('v2', `/spaces/${enc(spaceId)}`, { 'include-icon': 'true' }));
+    const icon = record(row.icon);
+    return {
+      id: text(row.id),
+      key: text(row.key),
+      type: text(row.type),
+      homepageId: text(row.homepageId),
+      iconPath: str(icon.path) ?? str(icon.apiDownloadLink),
     };
   }
 
@@ -431,6 +492,12 @@ export class ConfluenceClient {
 }
 
 const enc = encodeURIComponent;
+
+function headerImageOf(row: Json): CfPageInfo['headerImage'] {
+  const header = record(row.headerImage);
+  if (Object.keys(header).length === 0) return undefined;
+  return { fileId: str(header.fileId) ?? str(header.id), position: header.position };
+}
 
 function versionRef(value: unknown): CfVersionRef {
   const row = record(value);

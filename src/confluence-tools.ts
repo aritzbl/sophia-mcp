@@ -2,12 +2,16 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { adfAccountIds, adfToMarkdown, escapeText, warningKind } from './adf.js';
+import { adfAccountIds, adfCardPageIds, adfToMarkdown, escapeText, warningKind } from './adf.js';
 import type { AdfContext } from './adf.js';
 import { absolutePath, importAttachment } from './attachments.js';
+import type { PreparedFile } from './attachments.js';
 import { chunkVersions } from './chunks.js';
-import { ConfluenceClient, mapLimit } from './confluence.js';
-import type { CfAttachment, CfComment, CfNode, CfPageVersion, CfVersionRef } from './confluence.js';
+import { SophiaApiError } from './client.js';
+import { coverPolicy, downloadCover } from './cover.js';
+import { ConfluenceClient, ConfluenceError, mapLimit } from './confluence.js';
+import type { CfAttachment, CfComment, CfNode, CfPageVersion, CfSpaceDetail, CfVersionRef } from './confluence.js';
+import { parseEmojiProperty, withTitleEmoji } from './emoji.js';
 import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import { READ, run, spaceKeySchema } from './common.js';
@@ -58,13 +62,13 @@ export async function loadMapping(given: string): Promise<Mapping> {
   return parsed.data;
 }
 
-function confluenceClient(config: ToolConfig): ConfluenceClient {
+function confluenceClient(config: ToolConfig, titleCache?: Map<string, string | null>): ConfluenceClient {
   if (!config.atlassian) {
     throw new ToolInputError(
       'Confluence is not configured: set ATLASSIAN_SITE_URL, ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN in the MCP server environment (all three) and restart it. See the README for the token to create.',
     );
   }
-  return new ConfluenceClient(config.atlassian);
+  return new ConfluenceClient(config.atlassian, undefined, titleCache);
 }
 
 // ------------------------------------------------------------- page loading ----
@@ -108,6 +112,7 @@ function contextFor(
   currentSpaceKey: string | undefined,
   confluenceSpaceKey: string | undefined,
   names: Record<string, string> = {},
+  pageTitles: ReadonlyMap<string, string> = new Map(),
 ): AdfContext {
   return {
     people: mapping.people,
@@ -119,7 +124,134 @@ function contextFor(
     spaces: confluenceSpaceKey && currentSpaceKey ? { [confluenceSpaceKey]: currentSpaceKey, ...mapping.spaces } : mapping.spaces,
     jiraKeys: mapping.jiraKeys,
     currentSpaceKey,
+    pageTitles,
   };
+}
+
+/** Titles of the Confluence pages the link cards of these documents point to (one GET per page id, cached by the client). */
+async function linkTitles(client: ConfluenceClient, docs: unknown[], warnings: Set<string>): Promise<Map<string, string>> {
+  const ids = new Set<string>();
+  for (const doc of docs) for (const id of adfCardPageIds(doc, [...client.siteOrigins])) ids.add(id);
+  const titles = new Map<string, string>();
+  await mapLimit([...ids], client.concurrency, async (id) => {
+    try {
+      const title = await client.pageTitle(id);
+      if (title) titles.set(id, title);
+    } catch (error) {
+      const why = error instanceof ConfluenceError && error.status > 0 ? `HTTP ${error.status}` : 'network error';
+      warnings.add(`link title unreadable: ${id} (${why})`);
+    }
+  });
+  return titles;
+}
+
+/** A page property, or undefined when the page has none or it cannot be read (a warning says so, the import goes on). */
+async function readProperty(client: ConfluenceClient, pageId: string, key: string, warnings: Set<string>): Promise<unknown> {
+  try {
+    return await client.property(pageId, key);
+  } catch (error) {
+    if (error instanceof ConfluenceError && error.status === 404) return undefined;
+    warnings.add(`property ${key} unreadable: ${error instanceof ConfluenceError ? `HTTP ${error.status}` : describeError(error)}`);
+    return undefined;
+  }
+}
+
+const EMOJI_PROPERTY = 'emoji-title-published';
+const COVER_PROPERTY = 'cover-picture-id-published';
+const DEFAULT_COVER_POSITION = 50;
+
+/** What the cover property asks for: a file of the page (by its file id) or an image URL, and where to place it. */
+export type CoverSpec = { kind: 'file'; id: string; position: number } | { kind: 'url'; url: string; position: number };
+
+/**
+ * `cover-picture-id-published`: JSON `{"id": ..., "position": n}` (as a string or an object), a plain file id or
+ * an http(s) URL. Anything else is a warning, never an error. Position: 0-100, default 50.
+ */
+export function parseCover(value: unknown, headerImage?: { fileId?: string; position?: unknown }): { cover?: CoverSpec; warnings: string[] } {
+  const warnings: string[] = [];
+  let current: unknown = value ?? (headerImage?.fileId ? { id: headerImage.fileId, position: headerImage.position } : undefined);
+  if (current === undefined || current === null) return { warnings };
+  let position: unknown;
+  let raw: string | undefined;
+  for (let depth = 0; depth < 4 && raw === undefined; depth++) {
+    if (typeof current === 'string') {
+      const text = current.trim();
+      if (!text) return { warnings };
+      if (/^["{]/.test(text)) {
+        try {
+          current = JSON.parse(text);
+          continue;
+        } catch {
+          /* not JSON: it is the id or URL itself */
+        }
+      }
+      raw = text;
+    } else if (typeof current === 'number' && Number.isFinite(current)) {
+      raw = String(current);
+    } else if (current && typeof current === 'object' && !Array.isArray(current)) {
+      const row = current as Record<string, unknown>;
+      position = row.position ?? position;
+      current = row.id ?? row.fileId ?? row.url;
+      if (current === undefined || current === null || current === '') return { warnings };
+    } else {
+      break;
+    }
+  }
+  const shown = (typeof value === 'string' ? value : JSON.stringify(value) ?? '').slice(0, 60);
+  if (raw === undefined || raw.length > 2000 || /\s/.test(raw)) {
+    warnings.push(`cover format unknown: ${shown}`);
+    return { warnings };
+  }
+  let place = DEFAULT_COVER_POSITION;
+  if (position !== undefined && position !== null && position !== '') {
+    const n = Number(position);
+    if (Number.isFinite(n) && n >= 0 && n <= 100) place = Math.round(n);
+    else warnings.push(`cover position out of range: ${String(position).slice(0, 20)} (using ${DEFAULT_COVER_POSITION})`);
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      return { cover: { kind: 'url', url: new URL(raw).href, position: place }, warnings };
+    } catch {
+      warnings.push(`cover format unknown: ${shown}`);
+      return { warnings };
+    }
+  }
+  if (!/^[\w.:-]+$/.test(raw)) {
+    warnings.push(`cover format unknown: ${shown}`);
+    return { warnings };
+  }
+  return { cover: { kind: 'file', id: raw, position: place }, warnings };
+}
+
+/** The attachment of the page a cover file id points to (its fileId, or the Confluence attachment id). */
+function coverAttachment(attachments: CfAttachment[], id: string): CfAttachment | undefined {
+  return attachments.find((a) => a.fileId === id || a.id === id || a.id === `att${id}`);
+}
+
+/**
+ * The attachment of the homepage that is the logo of its space, or why there is none. Skips the default logos
+ * (`/images/...`, `default-space-logo`) and personal spaces (`~key`: the icon is the user's avatar).
+ */
+export function spaceLogo(space: CfSpaceDetail, homepageId: string, attachments: CfAttachment[]): { attachment?: CfAttachment; reason?: string } {
+  if (space.key.startsWith('~') || space.type === 'personal') return { reason: 'personal space' };
+  if (!space.iconPath) return { reason: 'no logo' };
+  let path = space.iconPath;
+  try {
+    path = new URL(space.iconPath, 'https://site.invalid').pathname;
+  } catch {
+    /* keep the raw path */
+  }
+  if (/^(\/wiki)?\/images\//.test(path) || space.iconPath.includes('default-space-logo')) return { reason: 'default logo' };
+  const match = /\/download\/attachments\/(\d+)\/([^/?#]+)/.exec(path);
+  if (!match || match[1] !== homepageId) return { reason: 'logo is not a file of the homepage' };
+  let name = match[2];
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    /* keep it */
+  }
+  const found = attachments.find((a) => a.title === name || a.id === name || a.id === `att${name}`);
+  return found ? { attachment: found } : { reason: `logo file "${name.slice(0, 60)}" is not an attachment of the homepage` };
 }
 
 /** Display names of the mapped people whose mentions carry no text (read only; unknown names stay out). */
@@ -152,6 +284,8 @@ const rootParentSchema = z
 // ------------------------------------------------------------------- tools ----
 
 export function registerConfluenceTools(server: McpServer, sophia: Sophia, config: ToolConfig): void {
+  /** Link titles live as long as the server process (see ConfluenceClient.pageTitle). */
+  const titleCache = new Map<string, string | null>();
   server.registerTool(
     'confluence_inventory',
     {
@@ -173,7 +307,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
         if (!input.overwrite && (await stat(outFile).then(() => true, () => false))) {
           throw new ToolInputError(`${outFile} already exists. Nothing was written. Pick another out_path or pass overwrite: true.`);
         }
-        const client = confluenceClient(config);
+        const client = confluenceClient(config, titleCache);
         const space = await client.space(input.space_key);
         const pages = await client.spacePages(space.id, 'current');
         const count = async (status: 'archived' | 'trashed') => {
@@ -257,7 +391,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Preview a Confluence page as Sophia Markdown',
       description:
         NEEDS_CONFLUENCE +
-        'Converts one page (or one version of it) to Sophia Markdown with the same code the import uses, and shows the result with the conversion warnings (dropped macros, unmapped people, missing files, links left as they were). Truncated to about 4000 characters. Use it to check the conversion before importing. Writes nothing.',
+        'Converts one page (or one version of it) to Sophia Markdown with the same code the import uses, and shows the result with the conversion warnings (dropped macros, unmapped people, missing files, links left as they were). The title shows its emoji (property emoji-title-published). Truncated to about 4000 characters. Use it to check the conversion before importing. Writes nothing.',
       inputSchema: {
         page_id: z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.').describe('Confluence page id.'),
         version: z.number().int().min(1).optional().describe('Version number; default the current one.'),
@@ -267,18 +401,21 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
     },
     (input) =>
       run(async () => {
-        const client = confluenceClient(config);
+        const client = confluenceClient(config, titleCache);
         const mapping = await loadMapping(input.mapping_path);
         const page = await client.page(input.page_id);
         const confluenceSpace = await client.spaceKeyOf(page.spaceId);
         const [body, attachments] = await Promise.all([client.pageVersion(input.page_id, input.version), client.attachments(input.page_id)]);
         const names = await mentionNames(client, mapping, [body.adf]);
-        const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace, names);
+        const propertyWarnings = new Set<string>();
+        const pageTitles = await linkTitles(client, [body.adf], propertyWarnings);
+        const emoji = parseEmojiProperty(await readProperty(client, input.page_id, EMOJI_PROPERTY, propertyWarnings));
+        const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace, names, pageTitles);
         const { markdown, warnings } = adfToMarkdown(body.adf, ctx, 'page');
-        const unique = [...new Set(warnings)];
+        const unique = [...new Set([...propertyWarnings, ...warnings])];
         const cut = markdown.length > PREVIEW_CHARS;
         return [
-          `"${body.title}" · page ${input.page_id} · version ${input.version ?? `${page.version.number} (current)`} · ${Buffer.byteLength(markdown)} bytes · ${unique.length} warning(s)`,
+          `"${withTitleEmoji(body.title, emoji)}" · page ${input.page_id} · version ${input.version ?? `${page.version.number} (current)`} · ${Buffer.byteLength(markdown)} bytes · ${unique.length} warning(s)`,
           unique.length > 0 ? `Warnings: ${countKinds(unique).join(', ')}\n${unique.slice(0, 10).map((w) => `- ${w}`).join('\n')}` : 'Warnings: none',
           '--- markdown ---',
           cut ? `${markdown.slice(0, PREVIEW_CHARS)}\n… (cut: ${markdown.length - PREVIEW_CHARS} more characters)` : markdown,
@@ -292,7 +429,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Idempotent: running it again only appends versions the page does not have yet; files and comments are matched by their Confluence id. Answers a short summary with warning counts. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover and icon are set again). Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed) and `icon`. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
@@ -303,7 +440,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    (input) => run(() => importContent(sophia, config, input)),
+    (input) => run(() => importContent(sophia, config, input, titleCache)),
   );
 }
 
@@ -367,8 +504,8 @@ interface ImportInput {
   root_parent_id?: string;
 }
 
-async function importContent(sophia: Sophia, config: ToolConfig, input: ImportInput): Promise<string> {
-  const client = confluenceClient(config);
+async function importContent(sophia: Sophia, config: ToolConfig, input: ImportInput, titleCache: Map<string, string | null>): Promise<string> {
+  const client = confluenceClient(config, titleCache);
   const mapping = await loadMapping(input.mapping_path);
   const isFolder = input.content_type === 'folder';
 
@@ -392,12 +529,14 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   }
 
   let confluenceSpace: string | undefined;
+  let spaceDetail: CfSpaceDetail | undefined;
   let data: PageData;
   if (isFolder) {
     data = { versions: [], bodies: [], attachments: [], comments: [] };
   } else {
     const pageInfo = info as Awaited<ReturnType<ConfluenceClient['page']>>;
-    confluenceSpace = await client.spaceKeyOf(pageInfo.spaceId);
+    spaceDetail = await client.spaceDetail(pageInfo.spaceId);
+    confluenceSpace = spaceDetail.key;
     data = await loadPage(client, input.content_id, true, client.concurrency);
     if (data.versions.length === 0) throw new ToolInputError(`Confluence page ${input.content_id} has no versions to import.`);
   }
@@ -436,8 +575,30 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     warnings.add(`parent not page or folder: ${info.parentType ?? 'unknown'} ${info.parentId} cannot be imported, so the page went ${parentSophiaId ? 'under root_parent_id' : 'to the root of the space'}`);
   }
   let importVersions: ImportVersion[];
-  const names = await mentionNames(client, mapping, [...data.bodies.map((b) => b.adf), ...data.comments.map((c) => c.adf)]);
-  const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace, names);
+  const allDocs = [...data.bodies.map((b) => b.adf), ...data.comments.map((c) => c.adf)];
+  const names = await mentionNames(client, mapping, allDocs);
+  const pageTitles = await linkTitles(client, allDocs, warnings);
+  const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace, names, pageTitles);
+
+  // Title emoji, cover and space logo (reads only; a property that cannot be read or understood is a warning).
+  let emoji: string | undefined;
+  let cover: CoverSpec | undefined;
+  let logo: { attachment?: CfAttachment; reason?: string } = { reason: 'not the homepage of its space' };
+  if (!isFolder) {
+    const pageInfo = info as Awaited<ReturnType<ConfluenceClient['page']>>;
+    const emojiValue = await readProperty(client, input.content_id, EMOJI_PROPERTY, warnings);
+    emoji = parseEmojiProperty(emojiValue);
+    if (emojiValue !== undefined && emojiValue !== null && emojiValue !== '' && !emoji) {
+      warnings.add(`title emoji unrecognized: ${(typeof emojiValue === 'string' ? emojiValue : JSON.stringify(emojiValue)).slice(0, 40)}`);
+    }
+    const parsed = parseCover(await readProperty(client, input.content_id, COVER_PROPERTY, warnings), pageInfo.headerImage);
+    cover = parsed.cover;
+    for (const warning of parsed.warnings) warnings.add(warning);
+    if (spaceDetail && spaceDetail.homepageId === input.content_id) {
+      logo = spaceLogo(spaceDetail, input.content_id, data.attachments);
+      if (logo.reason?.startsWith('logo ')) warnings.add(`space logo skipped: ${logo.reason}`);
+    }
+  }
   const pageCreatedAt = data.versions[0]?.createdAt ?? info.createdAt;
   if (isFolder) {
     if (!info.authorId || !info.createdAt) throw new ToolInputError(`Confluence folder ${input.content_id} has no author or date; cannot import it.`);
@@ -455,7 +616,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
       const authorId = version.authorId ?? info.authorId;
       if (!authorId || !version.createdAt) throw new ToolInputError(`Version ${version.number} of "${title}" has no author or date in Confluence.`);
       return {
-        title: input.title ?? (data.bodies[index].title || title),
+        title: withTitleEmoji(input.title ?? (data.bodies[index].title || title), emoji),
         body: converted.markdown,
         authorUserId: mapping.people[authorId],
         authoredAt: version.createdAt,
@@ -504,6 +665,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   const failures: string[] = [];
   let filesNew = 0;
   let filesKnown = 0;
+  const importedFiles = new Set<string>();
   for (const attachment of data.attachments) {
     try {
       const result = await importAttachment(sophia, config, {
@@ -516,11 +678,23 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
         uploadedByUserId: mapping.people[attachment.authorId as string],
         createdAt: attachment.createdAt ?? pageCreatedAt,
       });
+      importedFiles.add(attachment.id);
       if (result.created) filesNew++;
       else filesKnown++;
     } catch (error) {
       failures.push(`file "${attachment.title}": ${describeError(error)}`);
     }
+  }
+
+  // Cover and page icon (after the files: they are attachments of the page). Idempotent, so a re-run repeats them.
+  let coverLine = 'cover: none';
+  let iconLine = 'icon: none';
+  if (!isFolder) {
+    coverLine = await applyCover(sophia, config, {
+      cover, pageId, contentId: input.content_id, attachments: data.attachments, imported: importedFiles,
+      uploaderUserId: mapping.people[creatorId], createdAt: pageCreatedAt, warnings, failures,
+    });
+    iconLine = await applyIcon(sophia, pageId, logo, importedFiles, failures, warnings);
   }
 
   let commentsNew = 0;
@@ -562,6 +736,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     `files: ${filesNew} imported, ${filesKnown} already there${data.attachments.length === 0 ? '' : `, ${missingAttachments.length} referenced file(s) not ready`}`,
     `comments: ${commentsNew} imported, ${commentsKnown} already there`,
   ];
+  if (!isFolder) lines.push(`title emoji: ${emoji ?? 'none'}`, coverLine, iconLine);
   if (failures.length > 0) {
     lines.push(`FAILED (${failures.length}); run it again to retry only these:`, ...failures.slice(0, 5).map((f) => `- ${f}`));
   }
@@ -575,7 +750,101 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   return lines.join('\n');
 }
 
-/** Appends versions to an existing page, in requests small enough for the API. Returns how many went in. */
+/** Sets the cover of the page; returns the summary line. Unknown formats and unreachable images are warnings; only Sophia refusing the PUT is a failure. */
+async function applyCover(
+  sophia: Sophia,
+  config: ToolConfig,
+  args: {
+    cover: CoverSpec | undefined;
+    pageId: string;
+    contentId: string;
+    attachments: CfAttachment[];
+    imported: Set<string>;
+    uploaderUserId: string;
+    createdAt: string;
+    warnings: Set<string>;
+    failures: string[];
+  },
+): Promise<string> {
+  const { cover, warnings } = args;
+  if (!cover) return [...warnings].some((w) => w.startsWith('cover format unknown')) ? 'cover: failed (unknown format of the cover property)' : 'cover: none';
+  let attachmentId: string;
+  if (cover.kind === 'file') {
+    const found = coverAttachment(args.attachments, cover.id);
+    if (!found) {
+      warnings.add(`cover file not found: ${cover.id.slice(0, 60)}`);
+      return `cover: failed (file ${cover.id.slice(0, 60)} is not an attachment of the page)`;
+    }
+    if (!args.imported.has(found.id)) return `cover: failed (the file "${found.title}" did not import)`;
+    attachmentId = importId('confluence_attachment', found.id);
+  } else {
+    const sourceId = `cover:${args.contentId}`;
+    let file: PreparedFile;
+    try {
+      file = await downloadCover(cover.url, `cover-${args.contentId}`, coverPolicy(config.coverHosts, config.cover));
+    } catch (error) {
+      const why = describeError(error);
+      warnings.add(why.slice(0, 160));
+      return `cover: failed (${why.slice(0, 200)})`;
+    }
+    try {
+      const result = await importAttachment(sophia, config, {
+        pageId: args.pageId,
+        id: importId('confluence_attachment', sourceId),
+        sourceId,
+        path: file.path,
+        fileName: file.name,
+        contentType: file.contentType,
+        uploadedByUserId: args.uploaderUserId,
+        createdAt: args.createdAt,
+      });
+      attachmentId = result.attachment.id;
+    } catch (error) {
+      const why = describeError(error);
+      warnings.add(`cover upload failed: ${why.slice(0, 120)}`);
+      return `cover: failed (could not import the image: ${why.slice(0, 200)})`;
+    } finally {
+      await file.cleanup();
+    }
+  }
+  try {
+    await sophia.importSetCover(args.pageId, attachmentId, cover.position);
+    return `cover: set (position ${cover.position})`;
+  } catch (error) {
+    const why = describeError(error);
+    if (isRetriable(error)) args.failures.push(`cover: ${why}`);
+    else warnings.add(`cover refused by Sophia: ${why.slice(0, 120)}`);
+    return `cover: failed (${why.slice(0, 200)})`;
+  }
+}
+
+/** A 4xx from Sophia (not 429) will not change by retrying: it is a warning. 5xx, 429 and network errors are failures to retry. */
+function isRetriable(error: unknown): boolean {
+  return !(error instanceof SophiaApiError && error.status >= 400 && error.status < 500 && error.status !== 429);
+}
+
+/** Sets the space logo as the page icon (homepages only); returns the summary line. */
+async function applyIcon(
+  sophia: Sophia,
+  pageId: string,
+  logo: { attachment?: CfAttachment; reason?: string },
+  imported: Set<string>,
+  failures: string[],
+  warnings: Set<string>,
+): Promise<string> {
+  if (!logo.attachment) return 'icon: none';
+  if (!imported.has(logo.attachment.id)) return `icon: failed (the file "${logo.attachment.title}" did not import)`;
+  try {
+    await sophia.importSetIcon(pageId, importId('confluence_attachment', logo.attachment.id));
+    return 'icon: set';
+  } catch (error) {
+    const why = describeError(error);
+    if (isRetriable(error)) failures.push(`icon: ${why}`);
+    else warnings.add(`icon refused by Sophia: ${why.slice(0, 120)}`);
+    return `icon: failed (${why.slice(0, 200)})`;
+  }
+}
+
 /** The parent for an item with no Confluence parent: a Sophia uuid as it is, or the Sophia id of an imported Confluence page. */
 async function resolveRootParent(sophia: Sophia, rootParentId: string, title: string): Promise<string> {
   if (!/^\d+$/.test(rootParentId)) return rootParentId;

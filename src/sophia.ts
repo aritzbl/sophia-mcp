@@ -319,6 +319,24 @@ export class Sophia {
     });
   }
 
+  /** Sets the page cover (an image attachment of the page) and its vertical position, 0-100. Idempotent. */
+  importSetCover(pageId: string, attachmentId: string, position: number) {
+    return this.api.put<unknown>(`/import/pages/${enc(pageId)}/cover`, { attachmentId, position });
+  }
+
+  /** Sets the page icon (an image attachment of the page). Idempotent. */
+  importSetIcon(pageId: string, attachmentId: string) {
+    return this.api.put<unknown>(`/import/pages/${enc(pageId)}/icon`, { attachmentId });
+  }
+
+  /** Deletes an imported page and its whole subtree (only when all of it came from the import). */
+  importPurge(pageId: string) {
+    return this.api.post<{ pages: number; versions: number; comments: number; attachments: number }>(
+      `/import/pages/${enc(pageId)}/purge`,
+      {},
+    );
+  }
+
   importCheck(pageId: string) {
     return this.api.get<{ missingAttachments: string[] }>(`/import/pages/${enc(pageId)}/check`);
   }
