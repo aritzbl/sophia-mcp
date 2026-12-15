@@ -96,6 +96,7 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `import_check_page` | Referenced files that are not ready | `import:write` |
 | `import_purge_page` | Deletes an imported page and its whole subtree (only content that came from the import), to import it again after a converter fix | `import:write` |
 | `confluence_inventory` | Reads a Confluence space (read only): pages and folders in import order, versions, files, comments, people; writes a JSON file, answers a summary | none (Confluence credentials) |
+| `confluence_feature_scan` | Read only. Counts which Confluence features the current version of each page of a space (or of up to 500 `page_ids`) uses, plus its labels; writes a JSON file, answers the top 25 features | none (Confluence credentials) |
 | `confluence_preview` | One Confluence page (or version) as Sophia Markdown, with warnings | none (Confluence credentials) |
 | `import_confluence_page` | Reads one Confluence page or folder and imports it with all its versions, files and comments | `import:write` |
 
@@ -166,6 +167,14 @@ mention): `import_confluence_page` checks it **before writing anything** and lis
 7. `import_purge_page { page_id | content_id, confirm: true }` deletes an imported page **and its whole subtree** so it can be imported again after a fix in the converter. It only works when everything in the subtree came from the import (every page, comment and file is in the import map and no version was made in Sophia after the import); otherwise the API answers 409 `IMPORT_PAGE_NOT_PURGEABLE`, names the first page that blocks it and deletes nothing. The children are deleted too, so import the parent again before its children. It reads the page first and answers with its title and the counts of what was deleted. Call it only on pages that will be imported again.
 
    A page imported before 0.3.0 keeps its old versions as they were: without the title emoji and with the old link texts and emojis. Importing it again only appends new versions, so the way to fix it is to purge it and import it again.
+
+### Feature scan
+
+`confluence_feature_scan { space_key | page_ids, out_path, overwrite? }` helps decide which Confluence features Sophia needs. Give exactly one of `space_key` (current pages only, folders skipped, personal `~` keys work) or `page_ids` (up to 500, for archived pages). It fetches only the current version body of each page and its labels (`GET /pages/{id}/labels`), and writes JSON with `space`, `pagesScanned`, `pagesFailed` (`{id, reason}`; a labels failure is `labels: <status>` and the page's body counts are kept), `labels` and `features`.
+
+- `features` maps a name to `{ total, pages, examples }` (up to 5 `{id, title}`, titles cut at 80 characters), sorted by number of pages. Names: `node:<type>` and `mark:<type>` for every type; `table.*` (header row and column, merged and colored cells with a color histogram, widths, `table.layout=<v>`, rich cells, dates/statuses/mentions in cells); `layout.*` (`layout.columns=<n>`, `layout.columnWidth=<w>`, with table/media/panel); `panel.type=<t>`, `panel.custom`; `expand.inTable`, `expand.inLayout`; `media.*`; `mark.textColor=<c>`, `mark.backgroundColor=<c>`, `mark.alignment=<v>`, `mark.indentation=<n>`; `status.color=<c>`; `emoji.*` (total, in headings, at heading start, in cells, kind standard/atlassian/custom); `card.<type>.host=<hostname>`; `extension.<type>.key=<macro>`; `heading.level=<n>`, `heading.withEmoji`; `codeBlock.language=<l>`.
+- `labels` has `pagesWithLabels`, `labelsTotal`, `names` (top 200 by number of pages) and `prefixes` (global, my, team).
+- It stores no body text, link paths or queries (card hosts only), emails or account ids.
 
 ### Title emoji, cover and space logo
 

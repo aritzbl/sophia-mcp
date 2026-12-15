@@ -414,6 +414,12 @@ export class ConfluenceClient {
     return { title: text(row.title), adf: bodyOf(row.body) };
   }
 
+  /** The labels of a page (name and prefix: global, my or team). */
+  async labels(pageId: string): Promise<{ name: string; prefix: string }[]> {
+    const rows = await this.list(this.url('v2', `/pages/${enc(pageId)}/labels`, { limit: PAGE_LIMIT }));
+    return rows.map((row) => ({ name: text(row.name), prefix: text(row.prefix) })).filter((label) => label.name);
+  }
+
   async attachments(pageId: string): Promise<CfAttachment[]> {
     const rows = await this.list(this.url('v2', `/pages/${enc(pageId)}/attachments`, { limit: PAGE_LIMIT }));
     return rows.map((row) => ({

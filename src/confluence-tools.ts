@@ -16,6 +16,7 @@ import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import { READ, run, spaceKeySchema } from './common.js';
 import { pagePath, Sophia, ToolInputError } from './sophia.js';
+import { FeatureTally, LabelTally, scanAdf } from './feature-scan.js';
 import { downloadSpaceLogo, shownPath } from './space-logo.js';
 import type { RemoteLogo } from './space-logo.js';
 import type { ImportVersion } from './sophia.js';
@@ -395,6 +396,78 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
           `${totals.versions} versions · ${totals.attachments} files (${megabytes(totals.attachmentBytes)}) · ${totals.footerComments + totals.inlineComments} comments (${totals.footerComments} footer, ${totals.inlineComments} inline)`,
           `${peopleRows.length} people (${peopleRows.filter((p) => p.email).length} with a visible email)${input.scan_mentions ? '' : '; mentions NOT scanned'}`,
           `Written to ${path}`,
+        ].join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'confluence_feature_scan',
+    {
+      title: 'Count the Confluence features a space or a list of pages uses',
+      description:
+        NEEDS_CONFLUENCE +
+        'Read only. Fetches ONLY the current version body of each current page of a space (space_key, personal ~keys included; folders are skipped) or of each page in page_ids (up to 500 ids, for archived pages), and counts, per feature, the total occurrences and the number of distinct pages, with up to 5 example pages (id and title). Features: every node and mark type, tables (header row/column, merged and colored cells, widths, layout, rich cells, dates/statuses/mentions in cells), layouts (columns and widths), panels, expands, media, text colors and other marks, status, dates, emoji (in headings, in cells, kinds), mentions, cards (hostname only), extensions (macro keys), heading levels, code languages, task and decision lists. Also reads the labels of each page (names and prefixes global/my/team: how many pages have labels, and which). Writes JSON to out_path and answers the top 25 features by number of pages. It never writes body text, link paths, emails or account ids. Writes nothing to Confluence or Sophia.',
+      inputSchema: {
+        space_key: z.string().trim().min(1).max(255).optional().describe('Confluence space key (case sensitive; personal spaces start with ~). Give this or page_ids.'),
+        page_ids: z.array(z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.')).min(1).max(500).optional().describe('Confluence page ids (up to 500), e.g. archived pages. Give this or space_key.'),
+        out_path: z.string().trim().min(1).max(1024).regex(/\.json$/i, 'out_path must end in .json.').describe('Where to write the JSON file (absolute path ending in .json; folders are created). An existing file is not overwritten unless overwrite is true.'),
+        overwrite: z.boolean().default(false).describe('Allow replacing an existing out_path file.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (input) =>
+      run(async () => {
+        if (!input.space_key === !input.page_ids) throw new ToolInputError('Give exactly one of space_key or page_ids.');
+        const outFile = absolutePath(input.out_path);
+        if (!input.overwrite && (await stat(outFile).then(() => true, () => false))) {
+          throw new ToolInputError(`${outFile} already exists. Nothing was written. Pick another out_path or pass overwrite: true.`);
+        }
+        const client = confluenceClient(config, titleCache);
+        let source: { key: string; name: string } | 'page_ids';
+        let targets: { id: string; title?: string }[];
+        if (input.space_key) {
+          const space = await client.space(input.space_key);
+          source = { key: space.key, name: space.name };
+          targets = (await client.spacePages(space.id, 'current')).filter((node) => node.type === 'page').map((node) => ({ id: node.id, title: node.title }));
+        } else {
+          source = 'page_ids';
+          targets = [...new Set(input.page_ids)].map((id) => ({ id }));
+        }
+        const tally = new FeatureTally();
+        const labelTally = new LabelTally();
+        const failed: { id: string; reason: string }[] = [];
+        let scanned = 0;
+        await mapLimit(targets, client.concurrency, async (target) => {
+          let title = target.title ?? '';
+          try {
+            const body = await client.pageVersion(target.id);
+            title = target.title ?? body.title;
+            tally.add({ id: target.id, title }, scanAdf(body.adf));
+            scanned++;
+          } catch (error) {
+            failed.push({ id: target.id, reason: describeError(error).slice(0, 160) });
+            return;
+          }
+          try {
+            labelTally.add(await client.labels(target.id));
+          } catch (error) {
+            failed.push({ id: target.id, reason: `labels: ${error instanceof ConfluenceError && error.status ? error.status : 'error'}` });
+          }
+        });
+        failed.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
+        await mkdir(dirname(outFile), { recursive: true });
+        await writeFile(
+          outFile,
+          JSON.stringify({ generatedAt: new Date().toISOString(), space: source, pagesScanned: scanned, pagesFailed: failed, labels: labelTally, features: tally }, null, 2),
+          'utf8',
+        );
+        const top = tally.sorted().slice(0, 25).map(([name, stats]) => `${name}: ${stats.pages} pages, ${stats.total} total`);
+        return [
+          `${source === 'page_ids' ? 'Page list' : `Space ${source.key} (${source.name})`}: ${scanned} pages scanned, ${failed.length} failed${failed.length ? ` (first: ${failed[0].id} ${failed[0].reason})` : ''}`,
+          `labels: ${labelTally.pagesWithLabels} pages with labels, ${labelTally.labelsTotal} in total (${Object.entries(labelTally.toJSON().prefixes).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'})`,
+          `${tally.features.size} distinct features. Top ${top.length} by number of pages:`,
+          ...top,
+          `Written to ${outFile}`,
         ].join('\n');
       }),
   );
