@@ -169,7 +169,7 @@ export async function downloadFile(
   rawUrl: string,
   maxBytes: number,
   atlassian: AtlassianConfig | null,
-  overrides: { fileName?: string; contentType?: string } = {},
+  overrides: { fileName?: string; contentType?: string; timeoutMs?: number } = {},
 ): Promise<PreparedFile> {
   let current: URL;
   try {
@@ -183,7 +183,7 @@ export async function downloadFile(
   const dir = await mkdtemp(join(tmpdir(), 'sophia-mcp-'));
   const cleanup = () => rm(dir, { recursive: true, force: true });
   try {
-    const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+    const deadline = AbortSignal.timeout(overrides.timeoutMs ?? DOWNLOAD_TIMEOUT_MS);
     for (let hop = 0; ; hop++) {
       const headers: Record<string, string> = { 'User-Agent': 'sophia-mcp', Accept: '*/*' };
       const withAuth = sendsCredentials(current, atlassian);

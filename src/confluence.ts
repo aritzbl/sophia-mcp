@@ -437,6 +437,32 @@ export class ConfluenceClient {
     return `${this.base}/wiki/rest/api/content/${enc(pageId)}/child/attachment/${enc(attachmentId)}/download`;
   }
 
+  /**
+   * A site path or URL (the space logo path) as a download URL on the configured origin, with /wiki and the
+   * gateway prefix put back when missing. An absolute URL is accepted only on the configured origin or a site
+   * origin learned from the API; any other host gives undefined. The URL never carries credentials.
+   */
+  siteUrl(raw: string): string | undefined {
+    let url: URL;
+    try {
+      url = new URL(raw, this.config.origin);
+    } catch {
+      return undefined;
+    }
+    if (url.username || url.password) return undefined;
+    if (url.origin !== this.config.origin && !this.siteOrigins.has(url.origin)) return undefined;
+    const prefix = this.config.basePath ?? '';
+    let path = prefix && url.pathname.startsWith(`${prefix}/`) ? url.pathname.slice(prefix.length) : url.pathname;
+    if (!path.startsWith('/wiki/')) path = `/wiki${path}`;
+    return `${this.config.origin}${prefix}${path}${url.search}`;
+  }
+
+  /** The id of the attachment of a content with this file name (REST v1), or undefined. */
+  async attachmentIdByName(contentId: string, fileName: string): Promise<string | undefined> {
+    const rows = await this.list(new URL(`${this.base}/wiki/rest/api/content/${enc(contentId)}/child/attachment?filename=${encodeURIComponent(fileName)}&limit=1`));
+    return str(rows[0]?.id);
+  }
+
   /** Footer comments with all their replies (children, recursively), oldest first within a thread. */
   async footerComments(pageId: string): Promise<CfComment[]> {
     const roots = await this.list(this.url('v2', `/pages/${enc(pageId)}/footer-comments`, { 'body-format': 'atlas_doc_format', limit: PAGE_LIMIT }));
