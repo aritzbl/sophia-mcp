@@ -58,6 +58,7 @@ export function emojiFromHex(value: string): string | undefined {
   const points = text
     .split(/[-\s,_]+/)
     .map((part) => Number.parseInt(part.replace(/^(?:U\+|0x)/i, ''), 16));
+  if (points.length > 12) return undefined;
   if (points.some((p) => !Number.isFinite(p) || p > 0x10ffff || (p >= 0xd800 && p <= 0xdfff))) return undefined;
   // Emoji live above U+2000 (plus © and ®, and keycaps such as 0031-20e3); anything lower is a word or a number.
   const keycap = points.length >= 2 && points[0] < 0x80 && (points[1] === 0x20e3 || points[1] === 0xfe0f);
@@ -67,7 +68,7 @@ export function emojiFromHex(value: string): string | undefined {
 
 /** Decodes literal `\uXXXX` escapes (a surrogate pair becomes one emoji). Undefined when there are none. */
 export function decodeEscapes(value: string): string | undefined {
-  if (!/\\u[0-9a-fA-F]{4}/.test(value)) return undefined;
+  if (!/\\u(?:\{[0-9a-fA-F]{1,6}\}|[0-9a-fA-F]{4})/.test(value)) return undefined;
   const decoded = value.replace(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g, (_m, long: string | undefined, short: string | undefined) => {
     const code = Number.parseInt((long ?? short) as string, 16);
     return code <= 0x10ffff ? String.fromCodePoint(code) : '';
@@ -135,8 +136,27 @@ function isPlainEmoji(text: string): boolean {
   return Array.from(text).length <= 12 && /^\P{ASCII}+$/u.test(text);
 }
 
-/** `<emoji> <title>`, unless the title already starts with that emoji. */
+/** Sophia caps titles at 200 characters. */
+export const TITLE_MAX = 200;
+
+const withoutVariation = (text: string) => text.replace(/\uFE0F/g, '');
+
+/** Cuts a title to `max` UTF-16 units on a code point boundary, ending with "…" when it was cut. */
+export function truncateTitle(title: string, max: number): string {
+  if (title.length <= max) return title;
+  let out = '';
+  for (const char of title) {
+    if (out.length + char.length > max - 1) break;
+    out += char;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+/**
+ * `<emoji> <title>`, unless the title already starts with that emoji (U+FE0F is ignored in the comparison).
+ * The whole title is kept within Sophia's 200 characters: the title is cut, never the emoji.
+ */
 export function withTitleEmoji(title: string, emoji: string | undefined): string {
-  if (!emoji || title.startsWith(emoji)) return title;
-  return `${emoji} ${title}`;
+  if (!emoji || withoutVariation(title).startsWith(withoutVariation(emoji))) return truncateTitle(title, TITLE_MAX);
+  return `${emoji} ${truncateTitle(title, TITLE_MAX - emoji.length - 1)}`;
 }

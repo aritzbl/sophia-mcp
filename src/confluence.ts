@@ -135,13 +135,13 @@ export async function mapLimit<T, R>(
   return results;
 }
 
+export const TITLE_CACHE_MAX = 5000;
 const RETRY_STATUS = new Set([429, 502, 503, 504]);
 
 export class ConfluenceClient {
   /** Origins of the site learned from the API itself (the gateway hides the site host). */
   readonly siteOrigins = new Set<string>();
   private readonly base: string;
-  private readonly titles = new Map<string, Promise<string | undefined>>();
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   readonly concurrency: number;
@@ -149,6 +149,8 @@ export class ConfluenceClient {
   constructor(
     private readonly config: AtlassianConfig,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+    /** Page titles (null: the page is not there), shared by every client of the process. */
+    private readonly titleCache: Map<string, string | null> = new Map(),
   ) {
     this.base = `${config.origin}${config.basePath ?? ''}`;
     this.timeoutMs = config.timeoutMs ?? 30_000;
@@ -357,17 +359,29 @@ export class ConfluenceClient {
     return found ? found.value : undefined;
   }
 
-  /** The title of a page, cached for the life of this client; undefined when it cannot be read. */
-  pageTitle(id: string): Promise<string | undefined> {
-    let title = this.titles.get(id);
-    if (!title) {
-      title = this.get(this.url('v2', `/pages/${enc(id)}`)).then(
-        (row) => str(row.title),
-        () => undefined,
-      );
-      this.titles.set(id, title);
+  /**
+   * The title of a page (undefined when it does not exist). Successes and 404s are cached for the life of the
+   * process (at most ${TITLE_CACHE_MAX} entries); any other error is thrown and not cached.
+   */
+  async pageTitle(id: string): Promise<string | undefined> {
+    const known = this.titleCache.get(id);
+    if (known !== undefined) return known ?? undefined;
+    try {
+      const title = str((await this.get(this.url('v2', `/pages/${enc(id)}`))).title);
+      this.remember(id, title ?? null);
+      return title;
+    } catch (error) {
+      if (error instanceof ConfluenceError && error.status === 404) {
+        this.remember(id, null);
+        return undefined;
+      }
+      throw error;
     }
-    return title;
+  }
+
+  private remember(id: string, title: string | null): void {
+    if (this.titleCache.size >= TITLE_CACHE_MAX) this.titleCache.delete(this.titleCache.keys().next().value as string);
+    this.titleCache.set(id, title);
   }
 
   /** A space with its logo path. */

@@ -84,6 +84,28 @@ const parentSchema = (what: string) =>
 const pageResult = (page: { id: string; version: number }, spaceKey?: string) =>
   `${page.id} · version ${page.version}${spaceKey ? ` · link inside bodies: ${pagePath(spaceKey, page.id)}` : ''}`;
 
+/** How many pages hang below a page, from the space tree; undefined when the tree cannot be read. */
+async function subtreeSize(sophia: Sophia, spaceKey: string, rootId: string): Promise<number | undefined> {
+  try {
+    const nodes = await sophia.tree(spaceKey);
+    const children = new Map<string, string[]>();
+    for (const node of nodes) if (node.parentPageId) children.set(node.parentPageId, [...(children.get(node.parentPageId) ?? []), node.id]);
+    let count = 0;
+    const seen = new Set([rootId]);
+    for (const queue = [rootId]; queue.length > 0; ) {
+      for (const child of children.get(queue.pop() as string) ?? []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        count++;
+        queue.push(child);
+      }
+    }
+    return count;
+  } catch {
+    return undefined;
+  }
+}
+
 export function registerImportTools(server: McpServer, sophia: Sophia, config: ToolConfig): void {
   server.registerTool(
     'import_ids',
@@ -414,8 +436,9 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
       title: 'Delete an imported page and its subtree (import)',
       description:
         NEEDS +
-        'DELETES an imported page AND ITS WHOLE SUBTREE in Sophia (its versions, comments and files, and their import map rows; the files are removed from storage). It only works when everything in the subtree came from the import: every page, comment and file is in the import map and no version was made in Sophia after the import. Otherwise it answers 409 IMPORT_PAGE_NOT_PURGEABLE, names the first page that blocks it and why, and deletes nothing. Use it to import a page again after a fix in the converter. After a purge the parent must be imported again BEFORE its children (import_confluence_page in inventory order), because the children are gone too. Give page_id (Sophia uuid) or content_id (Confluence id, resolved through the import map). Answers the counts of what was deleted. Cannot be undone.',
+        'DELETES an imported page AND ITS WHOLE SUBTREE in Sophia (its versions, comments and files, and their import map rows; the files are removed from storage). It only works when everything in the subtree came from the import: every page, comment and file is in the import map and no version was made in Sophia after the import. Otherwise it answers 409 IMPORT_PAGE_NOT_PURGEABLE, names the first page that blocks it and why, and deletes nothing. Use it to import a page again after a fix in the converter. After a purge the parent must be imported again BEFORE its children (import_confluence_page in inventory order), because the children are gone too. Give page_id (Sophia uuid) or content_id (Confluence id, resolved through the import map). Answers the counts of what was deleted. Cannot be undone, so call it ONLY on pages that will be imported again, and only with confirm: true.',
       inputSchema: {
+        confirm: z.literal(true).describe('Must be the literal true: you understand the page and its whole subtree will be deleted.'),
         page_id: pageIdSchema.optional().describe('Sophia page id of the imported page to delete (with its subtree).'),
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').optional().describe('Confluence page or folder id, resolved through the import map. Give this or page_id.'),
       },
@@ -430,8 +453,11 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
           if (!row) throw new ToolInputError(`Confluence ${input.content_id} is not imported (not in the import map), so there is nothing to purge. Nothing was deleted.`);
           pageId = row.entityId;
         }
+        // Read the page first (a missing one stops here) so the answer names what was deleted.
+        const page = await sophia.page(pageId);
+        const subtree = await subtreeSize(sophia, page.space.key, pageId);
         const counts = await sophia.importPurge(pageId);
-        return `Purged page ${pageId} and its subtree: ${counts.pages} page(s), ${counts.versions} version(s), ${counts.comments} comment(s), ${counts.attachments} file(s). Import its parent again before its children.`;
+        return `Purged "${page.title}" (${pageId})${subtree ? ` with ${subtree} page(s) below it in the tree` : ''} and its subtree: ${counts.pages} page(s), ${counts.versions} version(s), ${counts.comments} comment(s), ${counts.attachments} file(s). Import its parent again before its children.`;
       }),
   );
 

@@ -9,10 +9,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SophiaApiError } from './client.js';
+import { coverPolicy, downloadCover, isPrivateAddress, parseCoverHosts } from './cover.js';
 import type { SophiaApi } from './client.js';
 import type { CfAttachment, CfSpaceDetail } from './confluence.js';
 import { parseCover, registerConfluenceTools, spaceLogo } from './confluence-tools.js';
 import { decodeEscapes, emojiFromHex, parseEmojiProperty, withTitleEmoji } from './emoji.js';
+import type { ToolConfig } from './tools.js';
 import { importId } from './ids.js';
 import { Sophia } from './sophia.js';
 
@@ -100,7 +102,7 @@ class FakeSophia implements SophiaApi {
   map = new Map<string, string>();
   files = new Set<string>();
   /** Paths of PUT routes that answer an error. */
-  failPut = new Set<string>();
+  failPut = new Map<string, number>();
 
   /** Back to a Sophia with nothing imported (the tools keep talking to this same object). */
   reset() {
@@ -150,7 +152,8 @@ class FakeSophia implements SophiaApi {
 
   async put(path: string, body: Record<string, any>): Promise<never> {
     this.calls.push({ method: 'PUT', path, body });
-    if (this.failPut.has(path)) throw new SophiaApiError(400, 'not an image', 'ATTACHMENT_NOT_IMAGE');
+    const status = this.failPut.get(path);
+    if (status) throw new SophiaApiError(status, status === 400 ? 'not an image' : 'boom', status === 400 ? 'ATTACHMENT_NOT_IMAGE' : undefined);
     if (/^\/import\/pages\/[^/]+\/(cover|icon)$/.test(path)) return {} as never;
     throw new Error(`Unexpected PUT ${path}`);
   }
@@ -172,8 +175,9 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
   let properties: Record<string, Record<string, unknown>> = {};
   let space: Record<string, unknown> = {};
   let page100: { number: number; title: string; adf: string }[] = [];
+  let resolved: Record<string, string[]> = {};
 
-  const answer = (status: number, body?: unknown, extra: { raw?: boolean; type?: string } = {}) => ({ status, body, ...extra });
+  const answer = (status: number, body?: unknown, extra: { raw?: boolean; type?: string; headers?: Record<string, string> } = {}) => ({ status, body, ...extra });
   const list = (results: unknown[]) => answer(200, { results, _links: { base: 'https://x.atlassian.net/wiki' } });
 
   function route(req: IncomingMessage) {
@@ -182,6 +186,15 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     const version = url.searchParams.get('version');
     if (path === '/img/cover.jpg') return answer(200, JPG, { raw: true, type: 'image/jpeg' });
     if (path === '/img/not-an-image') return answer(200, Buffer.from('<html>hi</html>'), { raw: true, type: 'text/html' });
+    if (path === '/img/fake.jpg') return answer(200, Buffer.from('<html>this is not a jpeg at all</html>'), { raw: true, type: 'image/jpeg' });
+    if (path === '/img/big-header.jpg') return answer(200, Buffer.concat([JPG, Buffer.alloc(500)]), { raw: true, type: 'image/jpeg' });
+    if (path === '/img/big-stream.jpg') return { status: 200, type: 'image/jpeg', chunks: [JPG, Buffer.alloc(300), Buffer.alloc(300)] };
+    if (path === '/img/icon.svg') return answer(200, Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'), { raw: true, type: 'image/svg+xml' });
+    if (path === '/redirect/ok') return answer(302, undefined, { headers: { Location: `http://cover.test:${port}/img/cover.jpg` } });
+    if (path === '/redirect/private') return answer(302, undefined, { headers: { Location: `http://internal.test:${port}/img/cover.jpg` } });
+    if (path === '/redirect/other-host') return answer(302, undefined, { headers: { Location: `http://evil.test:${port}/img/cover.jpg` } });
+    if (path === '/redirect/loop') return answer(302, undefined, { headers: { Location: `http://cover.test:${port}/redirect/loop` } });
+    if (path === '/wiki/api/v2/pages/403') return answer(403);
     if (path.startsWith('/wiki/rest/api/content/') && path.endsWith('/download')) return answer(200, PNG, { raw: true, type: 'image/png' });
     if (path === '/wiki/api/v2/spaces/10') return answer(200, space);
     const props = /^\/wiki\/api\/v2\/pages\/(\d+)\/properties$/.exec(path);
@@ -228,8 +241,13 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
   before(async () => {
     confluence = createServer((req, res) => {
       seen.push(req.url ?? '');
-      const result = route(req) as { status: number; body?: unknown; raw?: boolean; type?: string };
-      res.writeHead(result.status, { 'Content-Type': result.type ?? 'application/json' });
+      const result = route(req) as { status: number; body?: unknown; raw?: boolean; type?: string; headers?: Record<string, string>; chunks?: Buffer[] };
+      res.writeHead(result.status, { 'Content-Type': result.type ?? 'application/json', ...result.headers });
+      if (result.chunks) {
+        for (const chunk of result.chunks) res.write(chunk);
+        res.end();
+        return;
+      }
       res.end(result.raw ? (result.body as Buffer) : result.body === undefined ? undefined : JSON.stringify(result.body));
     });
     await new Promise<void>((done) => confluence.listen(0, '127.0.0.1', done));
@@ -241,6 +259,7 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
 
   beforeEach(async () => {
     seen = [];
+    resolved = { 'internal.test': ['192.168.1.5'] };
     properties = {};
     space = { id: '10', key: 'ENG', name: 'Engineering', type: 'global', homepageId: '100' };
     page100 = [
@@ -252,7 +271,15 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     registerConfluenceTools(server, new Sophia(sophia, 'https://w.test/sophia'), {
       maxFileBytes: 1024 * 1024,
       atlassian: { origin: `http://127.0.0.1:${port}`, email: EMAIL, apiToken: 'atl-secret-token', basePath: '', timeoutMs: 5000, maxRetries: 1, concurrency: 2 },
-    });
+      coverHosts: ['cover.test', 'internal.test'],
+      cover: {
+        allowHttp: true,
+        maxBytes: 400,
+        // Public-looking addresses unless a test says otherwise; the connection itself goes to the local test server.
+        resolve: async (host) => resolved[host] ?? ['203.0.113.9'],
+        dial: () => '127.0.0.1',
+      },
+    } satisfies ToolConfig);
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     client = new Client({ name: 'test', version: '1.0.0' });
     await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -338,7 +365,7 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
   });
 
   it('downloads an image URL as an extra attachment (cover:<pageId>) by the page author and sets it', async () => {
-    properties['200'] = { 'cover-picture-id-published': JSON.stringify({ id: `http://127.0.0.1:${port}/img/cover.jpg`, position: 80 }) };
+    properties['200'] = { 'cover-picture-id-published': JSON.stringify({ id: `http://cover.test:${port}/img/cover.jpg`, position: 80 }) };
     const result = await importPage('200');
     assert.equal(result.isError, false, result.text);
     const pageId = importId('confluence_page', '200');
@@ -349,16 +376,17 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     assert.equal(reserve?.body?.uploadedByUserId, U1);
     assert.equal(reserve?.body?.createdAt, '2020-05-01T10:00:00.000Z');
     assert.equal(reserve?.body?.contentType, 'image/jpeg');
+    assert.equal(reserve?.body?.fileName, 'cover-200.jpg');
     assert.equal(sophia.puts, 1);
     assert.deepEqual(putCalls().find((c) => c.path.endsWith('/cover'))?.body, { attachmentId: coverId, position: 80 });
     assert.match(result.text, /cover: set \(position 80\)/);
   });
 
   it('a cover URL that is not an image, or an unknown format, is a warning and the import still succeeds', async () => {
-    properties['200'] = { 'cover-picture-id-published': `http://127.0.0.1:${port}/img/not-an-image` };
+    properties['200'] = { 'cover-picture-id-published': `http://cover.test:${port}/img/not-an-image` };
     const notImage = await importPage('200');
     assert.equal(notImage.isError, false, notImage.text);
-    assert.match(notImage.text, /cover: failed \(the URL is not an image: text\/html\)/);
+    assert.match(notImage.text, /cover: failed \(cover not an image: text\/html\)/);
     assert.equal(putCalls().length, 0);
 
     sophia.reset();
@@ -376,12 +404,161 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     assert.equal(putCalls().length, 0);
   });
 
-  it('Sophia refusing the cover is reported as a failure of the import (run it again to retry)', async () => {
+  it('a 4xx from Sophia on the cover or icon is a warning; a 5xx is a failure to retry', async () => {
     properties['100'] = { 'cover-picture-id-published': 'f3' };
-    sophia.failPut.add(`/import/pages/${importId('confluence_page', '100')}/cover`);
+    space = { ...space, icon: { path: '/wiki/download/attachments/100/logo%20one.png' } };
+    const pageId = importId('confluence_page', '100');
+    sophia.failPut.set(`/import/pages/${pageId}/cover`, 400);
+    sophia.failPut.set(`/import/pages/${pageId}/icon`, 404);
+    const refused = await importPage('100');
+    assert.equal(refused.isError, false, refused.text);
+    assert.match(refused.text, /cover: failed \(That file is not an image/);
+    assert.match(refused.text, /icon: failed/);
+    assert.match(refused.text, /cover refused by Sophia/);
+    assert.match(refused.text, /icon refused by Sophia/);
+
+    sophia.reset();
+    sophia.failPut.set(`/import/pages/${pageId}/cover`, 503);
+    sophia.failPut.set(`/import/pages/${pageId}/icon`, 500);
+    const down = await importPage('100');
+    assert.equal(down.isError, true);
+    assert.match(down.text, /cover: failed/);
+    assert.match(down.text, /FAILED: 2 item\(s\)/);
+  });
+
+  it('cover URLs: a refused host, a private address and bad redirects fetch nothing and upload nothing', async () => {
+    const coverFor = (url: string) => {
+      properties['200'] = { 'cover-picture-id-published': JSON.stringify({ id: url, position: 10 }) };
+      return importPage('200');
+    };
+    const nothingUploaded = () => {
+      assert.equal(sophia.writes().filter((c) => c.path.includes('/attachments') || c.path.endsWith('/cover')).length, 0);
+      assert.equal(sophia.puts, 0);
+    };
+    // a host that is not in the allowlist: never fetched
+    const other = await coverFor(`http://example.com:${port}/img/cover.jpg`);
+    assert.equal(other.isError, false, other.text);
+    assert.match(other.text, /cover: failed \(cover url host not allowed: example\.com\)/);
+    assert.match(other.text, /cover url host not allowed: example\.com/);
+    assert.ok(!seen.some((u) => u.startsWith('/img/')), 'no request reached the image host');
+    nothingUploaded();
+    // the local test server itself, by address, is not in the allowlist either
+    const local = await coverFor(`http://127.0.0.1:${port}/img/cover.jpg`);
+    assert.match(local.text, /cover url host not allowed: 127\.0\.0\.1/);
+    // allowed host that resolves to a private address
+    resolved['cover.test'] = ['10.0.0.5'];
+    const priv = await coverFor(`http://cover.test:${port}/img/cover.jpg`);
+    assert.match(priv.text, /cover: failed \(cover url refused: cover\.test points to a private or local address\)/);
+    assert.ok(!seen.some((u) => u.startsWith('/img/')));
+    nothingUploaded();
+    // one of several addresses is private
+    resolved['cover.test'] = ['203.0.113.9', '169.254.169.254'];
+    assert.match((await coverFor(`http://cover.test:${port}/img/cover.jpg`)).text, /private or local address/);
+    resolved = { 'internal.test': ['192.168.1.5'] };
+    // a redirect to a private address, to another host, and a loop
+    const toPrivate = await coverFor(`http://cover.test:${port}/redirect/private`);
+    assert.match(toPrivate.text, /cover url refused: internal\.test points to a private or local address/);
+    assert.ok(!seen.some((u) => u.startsWith('/img/')), 'the private hop was never requested');
+    assert.match((await coverFor(`http://cover.test:${port}/redirect/other-host`)).text, /cover url host not allowed: evil\.test/);
+    assert.match((await coverFor(`http://cover.test:${port}/redirect/loop`)).text, /too many redirects/);
+    nothingUploaded();
+    // a redirect that stays on allowed hosts works
+    const ok = await coverFor(`http://cover.test:${port}/redirect/ok`);
+    assert.match(ok.text, /cover: set \(position 10\)/);
+  });
+
+  it('cover URLs: only images are uploaded (content type and magic bytes), and the size cap is enforced', async () => {
+    const coverFor = (path: string) => {
+      properties['200'] = { 'cover-picture-id-published': `http://cover.test:${port}${path}` };
+      return importPage('200');
+    };
+    const nothingUploaded = () => {
+      assert.equal(sophia.writes().filter((c) => c.path.includes('/attachments') || c.path.endsWith('/cover')).length, 0);
+      assert.equal(sophia.puts, 0);
+    };
+    const html = await coverFor('/img/not-an-image');
+    assert.equal(html.isError, false, html.text);
+    assert.match(html.text, /cover not an image: text\/html/);
+    nothingUploaded();
+    const fake = await coverFor('/img/fake.jpg');
+    assert.match(fake.text, /cover: failed \(cover not an image: the bytes are not png, jpeg, gif, webp or svg/);
+    nothingUploaded();
+    assert.match((await coverFor('/img/big-header.jpg')).text, /cover too large/);
+    assert.match((await coverFor('/img/big-stream.jpg')).text, /cover too large/);
+    nothingUploaded();
+    // svg is sniffed from its text
+    const svg = await coverFor('/img/icon.svg');
+    assert.match(svg.text, /cover: set/);
+    const reserve = sophia.writes().find((c) => c.path.endsWith('/attachments'));
+    assert.equal(reserve?.body?.contentType, 'image/svg+xml');
+    assert.equal(reserve?.body?.fileName, 'cover-200.svg');
+  });
+
+  it('cover downloads: https only by default, the default host list, and the address ranges', async () => {
+    assert.deepEqual(coverPolicy(undefined).hosts, ['images.unsplash.com']);
+    assert.deepEqual(parseCoverHosts(undefined), ['images.unsplash.com']);
+    assert.deepEqual(parseCoverHosts(' Images.Example.com , cdn.test,'), ['images.example.com', 'cdn.test']);
+    assert.deepEqual(parseCoverHosts(' , '), ['images.unsplash.com']);
+    const strict = coverPolicy(undefined, { resolve: async () => ['203.0.113.9'] });
+    await assert.rejects(downloadCover('http://images.unsplash.com/a.jpg', 'c', strict), /only https is allowed/);
+    await assert.rejects(downloadCover('https://example.com/a.jpg', 'c', strict), /cover url host not allowed: example\.com/);
+    await assert.rejects(downloadCover('https://images.unsplash.com:8443/a.jpg', 'c', strict), /port 8443 is not allowed/);
+    await assert.rejects(downloadCover('https://user:pw@images.unsplash.com/a.jpg', 'c', strict), /carries credentials/);
+    await assert.rejects(downloadCover('https://images.unsplash.com/a.jpg', 'c', coverPolicy(undefined, { resolve: async () => ['127.0.0.1'] })), /private or local/);
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.0.1', '169.254.169.254', '100.64.0.1', '100.127.255.255', '0.0.0.0', '::1', '::', 'fe80::1', 'fc00::1', 'fd12:3456::1', '::ffff:10.0.0.1', '::ffff:7f00:1', 'not-an-ip']) {
+      assert.equal(isPrivateAddress(ip), true, ip);
+    }
+    for (const ip of ['8.8.8.8', '172.32.0.1', '100.128.0.1', '203.0.113.9', '2606:4700:4700::1111', '::ffff:8.8.8.8']) {
+      assert.equal(isPrivateAddress(ip), false, ip);
+    }
+  });
+
+  it('titles are kept within 200 characters, cutting the title and never the emoji', async () => {
+    properties['100'] = { 'emoji-title-published': '1f4d8' };
+    page100[0].title = 'a'.repeat(200);
+    page100[1].title = 'b'.repeat(200);
     const result = await importPage('100');
-    assert.equal(result.isError, true);
-    assert.match(result.text, /cover: failed \(That file is not an image/);
+    assert.equal(result.isError, false, result.text);
+    const [first, second] = titles('100');
+    assert.equal(first.length, 200);
+    assert.equal(first, `📘 ${'a'.repeat(196)}…`);
+    assert.equal(second, `📘 ${'b'.repeat(196)}…`);
+
+    sophia.reset();
+    const override = await importPage('100', { title: 'c'.repeat(200) });
+    assert.equal(override.isError, false, override.text);
+    assert.deepEqual(titles('100').map((x) => x.length), [200, 200]);
+    assert.ok(titles('100').every((x) => x.startsWith('📘 c') && x.endsWith('…')));
+
+    // without an emoji a long Confluence title is cut too; a short one is untouched
+    assert.equal(withTitleEmoji('x'.repeat(250), undefined).length, 200);
+    assert.equal(withTitleEmoji('Short', undefined), 'Short');
+    // a title that starts with the emoji without its variation selector is not doubled
+    assert.equal(withTitleEmoji('⚠ Careful', '⚠️'), '⚠ Careful');
+    assert.equal(withTitleEmoji('⚠️ Careful', '⚠'), '⚠️ Careful');
+    assert.equal(withTitleEmoji('Careful', '⚠️'), '⚠️ Careful');
+    assert.equal(emojiFromHex(Array(13).fill('1f600').join('-')), undefined, 'at most 12 code points');
+    assert.equal(emojiFromHex(Array(12).fill('1f600').join('-'))?.length, 24);
+    assert.equal(decodeEscapes('\\u{1F600}'), '😀');
+    assert.equal(decodeEscapes('a\\u{1F600}b\\uD83D\\uDCD8'), 'a😀b📘');
+  });
+
+  it('link titles are cached for the whole server process; only successes and 404s', async () => {
+    const card = (id: string) => ({ type: 'inlineCard', attrs: { url: `https://x.atlassian.net/wiki/pages/viewpage.action?pageId=${id}` } });
+    page100[1].adf = doc(p(card('300'), t(' '), card('404'), t(' '), card('403')));
+    const gets = (id: string) => seen.filter((u) => u.split('?')[0] === `/wiki/api/v2/pages/${id}`).length;
+    const first = await importPage('100');
+    assert.equal(first.isError, false, first.text);
+    assert.match(first.text, /link title unreadable: 403 \(HTTP 403\)/);
+    sophia.reset();
+    const second = await importPage('100');
+    assert.equal(second.isError, false, second.text);
+    assert.equal(gets('300'), 1, 'two tool calls, one GET');
+    assert.equal(gets('404'), 1, 'a 404 is cached too');
+    assert.equal(gets('403'), 2, 'a 403 is not cached');
+    // the preview shares the same cache
+    await call('confluence_preview', { page_id: '100', mapping_path: mappingPath });
+    assert.equal(gets('300'), 1);
   });
 
   it('no properties: cover and icon none, no PUT', async () => {

@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { uploadLocalFile } from './attachments.js';
+import type { CoverPolicy } from './cover.js';
 import type { SophiaConfig } from './client.js';
 import {
   limitSchema,
@@ -31,7 +32,11 @@ const DEFAULT_BODY_CHARS = 30_000;
 const MAX_BODY_CHARS = 100_000;
 
 /** The settings the tools need besides the API. */
-export type ToolConfig = Pick<SophiaConfig, 'maxFileBytes' | 'atlassian'>;
+export type ToolConfig = Pick<SophiaConfig, 'maxFileBytes' | 'atlassian'> & {
+  coverHosts?: string[];
+  /** Tests only: replaces parts of the cover download policy (resolver, http, dial). */
+  cover?: Partial<CoverPolicy>;
+};
 
 /** "Title (id) · KEY · version N · link", as every write answers. */
 function pageSummary(sophia: Sophia, page: Page): string {

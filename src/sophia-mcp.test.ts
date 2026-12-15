@@ -540,30 +540,38 @@ describe('Tools, through an MCP client, with a fake API', () => {
   });
 
   it('import_purge_page purges by Sophia id or by Confluence id and explains a refusal', async () => {
-    const byId = await call('import_purge_page', { page_id: P1 });
+    const byId = await call('import_purge_page', { confirm: true, page_id: P1 });
     assert.equal(byId.isError, false, byId.text);
     assert.deepEqual(api.writes().at(-1), { method: 'POST', path: `/import/pages/${P1}/purge`, body: {} });
+    assert.match(byId.text, /^Purged "Runbook"/);
     assert.match(byId.text, /3 page\(s\), 11 version\(s\), 2 comment\(s\), 4 file\(s\)/);
+    assert.equal(api.calls[0].path, `/pages/${P1}`, 'the page is read before it is purged');
     api.calls = [];
-    const byContent = await call('import_purge_page', { content_id: '100' });
+    for (const confirm of [undefined, false, 'true']) {
+      const refused = await call('import_purge_page', { page_id: P1, ...(confirm === undefined ? {} : { confirm }) });
+      assert.equal(refused.isError, true);
+    }
+    assert.equal(api.calls.length, 0, 'without confirm: true nothing is called');
+    const byContent = await call('import_purge_page', { confirm: true, content_id: '100' });
     assert.equal(api.calls[0].path, '/import/map');
     assert.equal(api.writes()[0].path, `/import/pages/${P1}/purge`);
     assert.match(byContent.text, /3 page/);
     api.calls = [];
-    const unknown = await call('import_purge_page', { content_id: '999' });
+    const unknown = await call('import_purge_page', { confirm: true, content_id: '999' });
     assert.equal(unknown.isError, true);
     assert.match(unknown.text, /not imported.*Nothing was deleted/);
     assert.equal(api.writes().length, 0);
-    const neither = await call('import_purge_page', {});
+    const neither = await call('import_purge_page', { confirm: true });
     assert.equal(neither.isError, true);
     assert.match(neither.text, /exactly one of page_id/);
     api.failWith = new SophiaApiError(409, 'A comment was made in Sophia', 'IMPORT_PAGE_NOT_PURGEABLE', {}, { pageId: P2, reason: 'comment_not_imported' });
-    const blocked = await call('import_purge_page', { page_id: P1 });
+    const blocked = await call('import_purge_page', { confirm: true, page_id: P1 });
     assert.equal(blocked.isError, true);
     assert.match(blocked.text, /cannot be purged and nothing was deleted/);
     assert.match(blocked.text, new RegExp(`pageId: ${P2}; reason: comment_not_imported`));
     const description = (await client.listTools()).tools.find((t) => t.name === 'import_purge_page')?.description ?? '';
     assert.match(description, /WHOLE SUBTREE/);
+    assert.match(description, /ONLY on pages that will be imported again/);
     assert.match(description, /parent must be imported again BEFORE its children/);
   });
 
@@ -597,7 +605,7 @@ describe('Client', () => {
     };
     try {
       const api = new SophiaClient(
-        { apiUrl: 'http://sophia.test/api', token: TOKEN, webUrl: 'http://sophia.test/sophia', maxFileBytes: 1, atlassian: null },
+        { apiUrl: 'http://sophia.test/api', token: TOKEN, webUrl: 'http://sophia.test/sophia', maxFileBytes: 1, atlassian: null, coverHosts: [] },
         'test',
       );
       const error = await api.get('/import/users', { search: 'a b' }).catch((e: unknown) => e);

@@ -1,3 +1,5 @@
+import { parseCoverHosts } from './cover.js';
+
 /** Minimal client for the Sophia REST API, authenticated with a personal API token. */
 
 /** Credentials to read Confluence (read only). They go to that origin and nowhere else. */
@@ -28,6 +30,8 @@ export interface SophiaConfig {
   /** Largest file import_attachment accepts, in bytes. */
   maxFileBytes: number;
   atlassian: AtlassianConfig | null;
+  /** Hosts a Confluence cover URL may be downloaded from (CONFLUENCE_COVER_URL_HOSTS; default images.unsplash.com). */
+  coverHosts: string[];
 }
 
 /** An error answered by the API (or the network), with the raw details kept. */
@@ -144,7 +148,7 @@ export function readConfig(
     }
   }
   if (problems.length > 0 || !token) return { config: null, problems };
-  return { config: { apiUrl, token, webUrl, maxFileBytes, atlassian }, problems: [] };
+  return { config: { apiUrl, token, webUrl, maxFileBytes, atlassian, coverHosts: parseCoverHosts(env.CONFLUENCE_COVER_URL_HOSTS) }, problems: [] };
 }
 
 /**
