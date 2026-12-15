@@ -66,6 +66,7 @@ describe('Confluence REST client', () => {
   let site: Awaited<ReturnType<typeof start>>;
   let other: Awaited<ReturnType<typeof start>>;
   let throttled = 0;
+  let flaky = 0;
   const sleeps: number[] = [];
 
   const config = () => ({ origin: `http://127.0.0.1:${site.port}`, email: EMAIL, apiToken: API_TOKEN, maxRetries: 2, timeoutMs: 5000 });
@@ -95,6 +96,13 @@ describe('Confluence REST client', () => {
       if (path === '/wiki/api/v2/pages/429') {
         throttled++;
         return throttled <= 2 ? { status: 429, headers: { 'Retry-After': '3' } } : { status: 200, body: { id: '429', title: 'Finally', spaceId: '10', version: { number: 1 } } };
+      }
+      if (path === '/wiki/api/v2/pages/flaky502') {
+        flaky++;
+        return flaky <= 2 ? { status: flaky === 1 ? 502 : 504 } : { status: 200, body: { id: '502', title: 'Back', spaceId: '10', version: { number: 1 } } };
+      }
+      if (path === '/wiki/api/v2/spaces/77/pages') {
+        return { status: 200, body: { results: [{ id: '1', title: 'A' }], _links: { next: '/wiki/api/v2/spaces/77/pages?limit=250' } } };
       }
       if (path === '/wiki/api/v2/pages/always429') return { status: 429, headers: { 'Retry-After': '0' } };
       if (path === '/wiki/api/v2/pages/redirect') {
@@ -130,6 +138,27 @@ describe('Confluence REST client', () => {
     assert.ok(error instanceof ConfluenceError);
     assert.equal(error.status, 429);
     assert.match(error.message, /CONFLUENCE_CONCURRENCY/);
+  });
+
+  it('also retries 502 and 504, treats Retry-After 0 as the normal backoff, and retries network errors', async () => {
+    sleeps.length = 0;
+    const page = await client().page('flaky502');
+    assert.equal(page.title, 'Back');
+    assert.deepEqual(sleeps, [1000, 2000]);
+    sleeps.length = 0;
+    await client().page('always429').catch(() => undefined);
+    assert.deepEqual(sleeps, [1000, 2000], 'Retry-After: 0 is not an instant retry');
+    sleeps.length = 0;
+    const down = await client({ origin: 'http://127.0.0.1:1' }).page('1').catch((e: unknown) => e);
+    assert.ok(down instanceof ConfluenceError);
+    assert.equal(down.status, 0);
+    assert.equal(sleeps.length, 2, 'network errors use the same attempt cap');
+  });
+
+  it('stops with an error when _links.next repeats a URL', async () => {
+    const error = await client().spacePages('77').catch((e: unknown) => e);
+    assert.ok(error instanceof ConfluenceError);
+    assert.match(error.message, /loop/);
   });
 
   it('sends Basic credentials only to its own origin, also across redirects', async () => {

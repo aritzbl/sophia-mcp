@@ -132,7 +132,7 @@ function codeSpan(text: string): string {
 
 /** A name that fits inside `[..]` of a token. */
 function tokenLabel(name: string): string {
-  return Array.from(name.replace(/[`[\]]/g, '').replace(/\s+/g, ' ').trim())
+  return Array.from(name.replace(/[`[\]\\]/g, '').replace(/\s+/g, ' ').trim())
     .slice(0, TITLE_LIMIT)
     .join('')
     .trim();
@@ -214,7 +214,14 @@ class Renderer {
     const page = PAGE_URL.exec(url.pathname);
     if (page) {
       const [, confluenceKey, pageId, slug] = page;
-      const spaceKey = this.ctx.spaces[decodeURIComponent(confluenceKey)];
+      let decodedKey: string;
+      try {
+        decodedKey = decodeURIComponent(confluenceKey);
+      } catch {
+        this.warn(`link invalid encoding: ${confluenceKey.slice(0, 40)}`);
+        return { kind: 'url', href: value };
+      }
+      const spaceKey = this.ctx.spaces[decodedKey];
       if (!spaceKey) {
         this.warn(`space unmapped: ${confluenceKey}`);
         return { kind: 'url', href: value };
@@ -414,6 +421,8 @@ class Renderer {
           .replace(/\|/g, '\\|')
           .trim();
       });
+    const spans = rows.some((row) => (row.content ?? []).some((cell) => Number(cell.attrs?.colspan) > 1 || Number(cell.attrs?.rowspan) > 1));
+    if (spans) this.warn('table merged cells: content kept, layout not');
     const grid = rows.map(cells);
     const width = Math.max(1, ...grid.map((row) => row.length));
     const padded = grid.map((row) => [...row, ...Array<string>(width - row.length).fill('')]);
@@ -533,7 +542,8 @@ class Renderer {
     const id = typeof attrs.id === 'string' ? attrs.id : '';
     const shown = String(attrs.text ?? '').replace(/^@/, '').trim() || this.ctx.names?.[id] || '';
     const userId = this.ctx.people[id];
-    const label = tokenLabel(shown);
+    // A mapped person is never dropped: without any name the token says "user".
+    const label = tokenLabel(shown) || (userId ? 'user' : '');
     if (userId && label) return `@[${label}](user:${userId})`;
     this.warn(`mention unmapped: ${shown || 'someone'} (${id || 'no id'})`);
     return `@${escapeText(shown || 'user')}`;
@@ -597,14 +607,15 @@ function parseAdf(doc: unknown): AdfNode | null {
   return doc && typeof doc === 'object' && !Array.isArray(doc) ? (doc as AdfNode) : null;
 }
 
-/** Every accountId mentioned in an ADF document (the people the import must be able to map). */
-export function adfAccountIds(doc: unknown): Set<string> {
+/** Every accountId mentioned in an ADF document (the people the import must be able to map); onlyWithoutText keeps those whose mention carries no name. */
+export function adfAccountIds(doc: unknown, onlyWithoutText = false): Set<string> {
   const ids = new Set<string>();
   const walk = (node: AdfNode | null | undefined, depth: number) => {
     if (!node || typeof node !== 'object' || depth > 500) return;
     if (node.type === 'mention') {
       const id = node.attrs?.id;
-      if (typeof id === 'string' && id && id !== 'all' && id !== 'here') ids.add(id);
+      const named = String(node.attrs?.text ?? '').replace(/^@/, '').trim() !== '';
+      if (typeof id === 'string' && id && id !== 'all' && id !== 'here' && !(onlyWithoutText && named)) ids.add(id);
     }
     for (const child of node.content ?? []) walk(child, depth + 1);
   };

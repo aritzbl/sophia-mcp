@@ -95,6 +95,7 @@ after(() => {
 describe('Tokens and paths', () => {
   it('writes the token Sophia expects, with a name its pattern accepts', () => {
     assert.equal(attachmentToken(ID, 'plan [final] (1).png'), `![plan final 1.png](attachment:${ID})`);
+    assert.equal(attachmentToken(ID, 'a\\b\\.png'), `![ab.png](attachment:${ID})`);
     assert.equal(attachmentToken(ID, `${'x'.repeat(100)}.png`), `![${'x'.repeat(80)}](attachment:${ID})`);
   });
 

@@ -95,6 +95,20 @@ describe('ADF mentions', () => {
     assert.equal(warningKind(result.warnings[0]), 'mention unmapped');
   });
 
+  it('a mapped mention without text uses the fetched name, or "user", and never warns unmapped', () => {
+    const bare = { type: 'mention', attrs: { id: 'acc1' } };
+    assert.equal(md([p(bare)], { names: { acc1: 'Ana Perez' } }).markdown, `@[Ana Perez](user:${USER})`);
+    const fallback = md([p(bare)]);
+    assert.equal(fallback.markdown, `@[user](user:${USER})`);
+    assert.deepEqual(fallback.warnings, []);
+    assert.equal(md([p({ type: 'mention', attrs: { id: 'acc9' } })]).warnings[0], 'mention unmapped: someone (acc9)');
+    assert.deepEqual([...adfAccountIds(doc(p(bare, mention('acc2'))), true)], ['acc1']);
+  });
+
+  it('a backslash in a name cannot break the token', () => {
+    assert.equal(md([p(mention('acc1', '@Bob\\'))]).markdown, `@[Bob](user:${USER})`);
+  });
+
   it('finds the account ids of a document', () => {
     assert.deepEqual([...adfAccountIds(doc(p(mention('a'), t('x')), { type: 'bulletList', content: [{ type: 'listItem', content: [p(mention('b'), mention('a'))] }] }))].sort(), ['a', 'b']);
     assert.deepEqual([...adfAccountIds(JSON.stringify(doc(p(mention('c')))))], ['c']);
@@ -165,6 +179,13 @@ describe('ADF links', () => {
     const tiny = md([inlineLink('https://x.atlassian.net/wiki/x/AbCd')]);
     assert.equal(tiny.markdown, '[x](https://x.atlassian.net/wiki/x/AbCd)');
     assert.equal(warningKind(tiny.warnings[0]), 'tiny link');
+  });
+
+  it('a malformed percent-encoding in the space key keeps the link and warns instead of throwing', () => {
+    const href = 'https://x.atlassian.net/wiki/spaces/%E0%A4%A/pages/12';
+    const result = md([p(t('x', { type: 'link', attrs: { href } }))]);
+    assert.match(result.markdown, /^\[x\]\(https:\/\/x\.atlassian\.net/);
+    assert.ok(result.warnings.some((w) => w.startsWith('link invalid encoding')));
   });
 
   it('a Jira url becomes the mapped ticket key as plain text', () => {
@@ -249,6 +270,13 @@ describe('ADF blocks', () => {
     assert.equal(text([{ type: 'table', content: [header, row] }]), '| A | B |\n| --- | --- |\n| 1\\|2 | x - y - z |');
     const codeRow = { type: 'tableRow', content: [{ type: 'tableCell', content: [{ type: 'codeBlock', content: [t('a\nb')] }] }] };
     assert.equal(text([{ type: 'table', content: [codeRow] }]), '|  |\n| --- |\n| `a b` |');
+  });
+
+  it('merged table cells warn that the layout is lost', () => {
+    const row = { type: 'tableRow', content: [{ type: 'tableCell', attrs: { colspan: 2 }, content: [p(t('wide'))] }] };
+    const result = md([{ type: 'table', content: [row] }]);
+    assert.match(result.markdown, /wide/);
+    assert.deepEqual(result.warnings, ['table merged cells: content kept, layout not']);
   });
 
   it('very deep nesting is flattened with a warning instead of overflowing', () => {

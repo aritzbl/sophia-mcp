@@ -123,6 +123,8 @@ export async function mapLimit<T, R>(
   return results;
 }
 
+const RETRY_STATUS = new Set([429, 502, 503, 504]);
+
 export class ConfluenceClient {
   /** Origins of the site learned from the API itself (the gateway hides the site host). */
   readonly siteOrigins = new Set<string>();
@@ -160,8 +162,18 @@ export class ConfluenceClient {
 
   private async get(first: URL): Promise<Json> {
     for (let attempt = 0; ; attempt++) {
-      const response = await this.fetchFollowing(first);
-      if ((response.status === 429 || response.status === 503) && attempt < this.maxRetries) {
+      let response: Response;
+      try {
+        response = await this.fetchFollowing(first);
+      } catch (error) {
+        // Network errors and timeouts (status 0) are transient: same backoff and cap as 429/503.
+        if (error instanceof ConfluenceError && error.status === 0 && attempt < this.maxRetries) {
+          await this.sleep(Math.min(1000 * 2 ** attempt, MAX_WAIT_MS));
+          continue;
+        }
+        throw error;
+      }
+      if (RETRY_STATUS.has(response.status) && attempt < this.maxRetries) {
         await response.body?.cancel();
         await this.sleep(this.waitMs(response, attempt));
         continue;
@@ -222,7 +234,9 @@ export class ConfluenceClient {
 
   private waitMs(response: Response, attempt: number): number {
     const asked = Number(response.headers.get('retry-after'));
-    const wait = Number.isFinite(asked) && asked >= 0 && response.headers.has('retry-after') ? asked * 1000 : 1000 * 2 ** attempt;
+    const backoff = 1000 * 2 ** attempt;
+    // Retry-After: 0 still waits the normal backoff.
+    const wait = Number.isFinite(asked) && asked > 0 && response.headers.has('retry-after') ? asked * 1000 : backoff;
     return Math.min(wait, MAX_WAIT_MS);
   }
 
@@ -275,7 +289,12 @@ export class ConfluenceClient {
   private async list(first: URL): Promise<Json[]> {
     const all: Json[] = [];
     let url: URL | null = first;
+    const visited = new Set<string>();
     while (url) {
+      if (visited.has(url.href)) {
+        throw new ConfluenceError(`Confluence paginated in a loop (the next link repeats ${this.shown(url)}). Stopped to avoid an endless request.`, 0);
+      }
+      visited.add(url.href);
       const page = await this.get(url);
       all.push(...(Array.isArray(page.results) ? page.results.map(record) : []));
       const next = str(record(page._links).next);

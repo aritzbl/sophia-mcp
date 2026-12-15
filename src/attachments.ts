@@ -51,7 +51,7 @@ const MB = 1024 * 1024;
 /** The token for a file, with a name Sophia's pattern accepts. */
 export function attachmentToken(id: string, name: string): string {
   const hint = name
-    .replace(/[[\]()\r\n]/g, '')
+    .replace(/[[\]()\\\r\n]/g, '')
     .trim()
     .slice(0, MAX_TOKEN_NAME_LENGTH);
   return `![${hint}](attachment:${id})`;

@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -107,9 +107,11 @@ function contextFor(
   attachments: CfAttachment[],
   currentSpaceKey: string | undefined,
   confluenceSpaceKey: string | undefined,
+  names: Record<string, string> = {},
 ): AdfContext {
   return {
     people: mapping.people,
+    names,
     attachments: new Map(
       attachments.filter((a) => a.fileId).map((a) => [a.fileId, { sourceId: a.id, name: a.title }]),
     ),
@@ -118,6 +120,18 @@ function contextFor(
     jiraKeys: mapping.jiraKeys,
     currentSpaceKey,
   };
+}
+
+/** Display names of the mapped people whose mentions carry no text (read only; unknown names stay out). */
+async function mentionNames(client: ConfluenceClient, mapping: Mapping, docs: unknown[]): Promise<Record<string, string>> {
+  const ids = new Set<string>();
+  for (const doc of docs) for (const id of adfAccountIds(doc, true)) if (mapping.people[id]) ids.add(id);
+  const names: Record<string, string> = {};
+  await mapLimit([...ids], client.concurrency, async (id) => {
+    const { displayName } = await client.user(id);
+    if (displayName) names[id] = displayName;
+  });
+  return names;
 }
 
 const megabytes = (bytes: number) => `${Math.round((bytes / MB) * 10) / 10} MB`;
@@ -147,13 +161,18 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
         'Lists every current page and folder of a space in import order (parents before children) with author, dates, number of versions, attachments (count and bytes) and comments, the archived/trashed counts, and every person seen (authors of pages, versions, files and comments, and mentions) with display name, email when the profile shows it, and how many times they appear. It also reports the space name and its homepageId (the page to import first when everything goes into one Sophia space). Writes it all as JSON to out_path and answers only a short summary, so you can plan the migration (people mapping, order) without reading the data. It reads every version body to find mentions, so a big space takes a while (scan_mentions=false skips that). Writes nothing to Confluence or Sophia.',
       inputSchema: {
         space_key: z.string().trim().min(1).max(255).describe('Confluence space key, e.g. ENG (case sensitive).'),
-        out_path: z.string().trim().min(1).max(1024).describe('Where to write the JSON file (absolute path; folders are created).'),
+        out_path: z.string().trim().min(1).max(1024).regex(/\.json$/i, 'out_path must end in .json.').describe('Where to write the JSON file (absolute path ending in .json; folders are created). An existing file is not overwritten unless overwrite is true.'),
+        overwrite: z.boolean().default(false).describe('Allow replacing an existing out_path file.'),
         scan_mentions: z.boolean().default(true).describe('Read every version body to find @mentions (slower, more complete people list).'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     (input) =>
       run(async () => {
+        const outFile = absolutePath(input.out_path);
+        if (!input.overwrite && (await stat(outFile).then(() => true, () => false))) {
+          throw new ToolInputError(`${outFile} already exists. Nothing was written. Pick another out_path or pass overwrite: true.`);
+        }
         const client = confluenceClient(config);
         const space = await client.space(input.space_key);
         const pages = await client.spacePages(space.id, 'current');
@@ -216,7 +235,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
           footerComments: sum((row) => row.footerCommentCount),
           inlineComments: sum((row) => row.inlineCommentCount),
         };
-        const path = absolutePath(input.out_path);
+        const path = outFile;
         await mkdir(dirname(path), { recursive: true });
         await writeFile(
           path,
@@ -253,7 +272,8 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
         const page = await client.page(input.page_id);
         const confluenceSpace = await client.spaceKeyOf(page.spaceId);
         const [body, attachments] = await Promise.all([client.pageVersion(input.page_id, input.version), client.attachments(input.page_id)]);
-        const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace);
+        const names = await mentionNames(client, mapping, [body.adf]);
+        const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace, names);
         const { markdown, warnings } = adfToMarkdown(body.adf, ctx, 'page');
         const unique = [...new Set(warnings)];
         const cut = markdown.length > PREVIEW_CHARS;
@@ -412,8 +432,12 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
 
   // 4. Convert (no writes yet): a version too big stops everything here.
   const warnings = new Set<string>();
+  if (info.parentId && !parentId) {
+    warnings.add(`parent not page or folder: ${info.parentType ?? 'unknown'} ${info.parentId} cannot be imported, so the page went ${parentSophiaId ? 'under root_parent_id' : 'to the root of the space'}`);
+  }
   let importVersions: ImportVersion[];
-  const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace);
+  const names = await mentionNames(client, mapping, [...data.bodies.map((b) => b.adf), ...data.comments.map((c) => c.adf)]);
+  const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace, names);
   const pageCreatedAt = data.versions[0]?.createdAt ?? info.createdAt;
   if (isFolder) {
     if (!info.authorId || !info.createdAt) throw new ToolInputError(`Confluence folder ${input.content_id} has no author or date; cannot import it.`);
@@ -507,10 +531,16 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     for (const warning of converted.warnings) warnings.add(warning);
     const quoted = comment.selection?.replace(/\s+/g, ' ').trim();
     const body = [quoted ? `> ${escapeText(quoted)}` : '', converted.markdown].filter(Boolean).join('\n\n') || '(no text)';
+    const parentCommentId = comment.parentId ? sophiaComments.get(comment.parentId) : undefined;
+    if (comment.parentId && !parentCommentId) {
+      // Its parent did not get in: a reply imported now would stay a top-level comment forever.
+      failures.push(`${comment.kind} comment ${comment.id}: skipped because its parent comment ${comment.parentId} was not imported; run it again`);
+      continue;
+    }
     try {
       const result = await sophia.importComment(pageId, {
         sourceId: comment.id,
-        parentCommentId: comment.parentId ? sophiaComments.get(comment.parentId) : undefined,
+        parentCommentId,
         body,
         authorUserId: mapping.people[comment.authorId as string],
         createdAt: comment.createdAt ?? importVersions[importVersions.length - 1].authoredAt,
@@ -540,6 +570,8 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
       ? `warnings: ${countKinds(unique).join(', ')}\nfirst ${Math.min(5, unique.length)}: ${unique.slice(0, 5).join(' | ')}`
       : 'warnings: none',
   );
+  // Everything above was written; the error flag makes sure the caller does not miss the failures.
+  if (failures.length > 0) throw new ToolInputError(`FAILED: ${failures.length} item(s) of "${title}" did not import. What WAS written:\n${lines.join('\n')}`);
   return lines.join('\n');
 }
 

@@ -41,6 +41,8 @@ class FakeSophia implements SophiaApi {
   pages = new Map<string, { versions: Record<string, any>[]; body: Record<string, any> }>();
   files = new Map<string, Record<string, any>>();
   comments = new Map<string, string>();
+  /** sourceIds of comments whose import fails. */
+  failComments = new Set<string>();
 
   writes() {
     return this.calls.filter((c) => c.method !== 'GET');
@@ -92,6 +94,7 @@ class FakeSophia implements SophiaApi {
     }
     match = /^\/import\/pages\/([^/]+)\/comments$/.exec(path);
     if (match) {
+      if (this.failComments.has(body.sourceId)) throw new Error('boom');
       const known = this.comments.get(body.sourceId);
       const id = known ?? `sophia-comment-${body.sourceId}`;
       this.comments.set(body.sourceId, id);
@@ -118,6 +121,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
   let folder = '';
   let mappingPath = '';
   let partialMappingPath = '';
+  let bothMappingPath = '';
   /** Versions of page 100 as Confluence has them (one more is added in a test). */
   const versions = [
     { number: 1, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z', adf: doc(p(t('Hello'))), title: 'Runbook' },
@@ -136,6 +140,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     '300': [{ number: 1, title: 'Overview', createdAt: '2021-01-01T10:00:00.000Z' }, { number: 2, title: 'Home', createdAt: '2021-02-01T10:00:00.000Z' }],
     '301': [{ number: 1, title: 'Top level', createdAt: '2021-01-01T10:00:00.000Z' }],
     '302': [{ number: 1, title: 'Another top level', createdAt: '2021-01-01T10:00:00.000Z' }],
+    '500': [{ number: 1, title: 'Board child', createdAt: '2021-01-01T10:00:00.000Z' }],
     '400': [{ number: 1, title: 'Child', createdAt: '2021-01-01T10:00:00.000Z' }],
   };
 
@@ -182,19 +187,21 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     if (path === '/wiki/api/v2/pages/100/inline-comments') {
       return list([{ id: 'i1', resolutionStatus: 'resolved', properties: { inlineOriginalSelection: 'restart the *server*' }, version: { authorId: 'acc1', createdAt: '2020-02-04T10:00:00.000Z' }, ...wrap(doc(p(t('Done')))) }]);
     }
+    if (path === '/wiki/api/v2/pages/500/footer-comments') return list([{ id: 'cbad', version: { authorId: 'acc1', createdAt: '2021-02-02T10:00:00.000Z' }, ...wrap(doc(p(t('Parent')))) }]);
+    if (path === '/wiki/api/v2/footer-comments/cbad/children') return list([{ id: 'creply', version: { authorId: 'acc1', createdAt: '2021-02-03T10:00:00.000Z' }, ...wrap(doc(p(t('Reply')))) }]);
     if (/^\/wiki\/api\/v2\/(footer|inline)-comments\/[^/]+\/children$/.test(path)) return list([]);
     if (path === '/wiki/api/v2/pages/200') {
       return answer(200, { id: '200', title: 'Huge', spaceId: '10', parentId: null, parentType: null, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z', version: { number: 1 }, ...wrap(doc(p(t('x'.repeat(250_000))))) });
     }
-    const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
+    const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d|5\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
     if (extra) {
       const id = extra[1];
-      const parent = id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
+      const parent = id === '500' ? { parentId: '777', parentType: 'whiteboard' } : id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
       const own = extraVersions[id].filter((v) => !version || v.number === Number(version));
       const last = own[own.length - 1];
       if (extra[2] === '/versions') return list(extraVersions[id].map((v) => ({ number: v.number, authorId: 'acc1', createdAt: v.createdAt })));
       if (extra[2]) return list([]);
-      return answer(200, { id, title: last.title, spaceId: '10', ...parent, authorId: 'acc1', createdAt: '2021-01-01T10:00:00.000Z', version: { number: last.number }, ...wrap(doc(p(t(last.title)))) });
+      return answer(200, { id, title: last.title, spaceId: '10', ...parent, authorId: 'acc1', createdAt: '2021-01-01T10:00:00.000Z', version: { number: last.number }, ...wrap(id === '500' ? doc(p({ type: 'mention', attrs: { id: 'acc2' } }, t(' hi'))) : doc(p(t(last.title)))) });
     }
     if (path === '/wiki/api/v2/pages/200/versions') return list([{ number: 1, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z' }]);
     if (/^\/wiki\/api\/v2\/pages\/200\/(attachments|footer-comments|inline-comments)$/.test(path)) return list([]);
@@ -227,6 +234,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     mappingPath = join(folder, 'mapping.json');
     partialMappingPath = join(folder, 'partial.json');
     await writeFile(mappingPath, JSON.stringify({ people: { acc1: U1, acc2: U2 }, spaces: { ENG: 'ENGX' }, jiraKeys: { MC: 'KOIN' } }));
+    bothMappingPath = join(folder, 'both.json');
+    await writeFile(bothMappingPath, JSON.stringify({ people: { acc1: U1, acc2: U2 }, spaces: { ENG: 'ENGX' } }));
     await writeFile(partialMappingPath, JSON.stringify({ people: { acc1: U1 }, spaces: { ENG: 'ENGX' } }));
 
     sophiaApi = new FakeSophia();
@@ -458,6 +467,38 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const file = JSON.parse(await readFile(out, 'utf8'));
     assert.equal(file.space.homepageId, '100');
     assert.equal(file.space.name, 'Engineering');
+  });
+
+  it('mentions without text get the Confluence name; a failed parent comment skips its reply and the result is an error', async () => {
+    sophiaApi.failComments.add('cbad');
+    const result = await call('import_confluence_page', importArgs({ content_id: '500', mapping_path: bothMappingPath }));
+    sophiaApi.failComments.clear();
+    assert.equal(result.isError, true, 'failures must not look like success');
+    assert.match(result.text.split('\n')[0], /^FAILED/);
+    assert.match(result.text, /versions: 1 imported/, 'what was written is still reported');
+    assert.match(result.text, /comment cbad: .*boom/);
+    assert.match(result.text, /comment creply: skipped because its parent comment cbad was not imported/);
+    assert.match(result.text, /parent not page or folder: whiteboard 777.*root of the space/);
+    const created = sophiaApi.writes().find((c) => c.path === '/import/spaces/ENGX/pages');
+    assert.equal(created?.body?.parentPageId, undefined);
+    assert.equal((created?.body?.versions as { body: string }[])[0].body, `@[Bo Li](user:${U2}) hi`);
+    assert.equal(sophiaApi.writes().filter((c) => c.path.endsWith('/comments') && c.body?.sourceId === 'creply').length, 0, 'the reply was not posted as a top-level comment');
+
+    sophiaApi.calls = [];
+    const again = await call('import_confluence_page', importArgs({ content_id: '500', mapping_path: bothMappingPath }));
+    assert.equal(again.isError, false, again.text);
+    assert.match(again.text, /comments: 2 imported/);
+  });
+
+  it('inventory needs a .json path and does not overwrite unless asked', async () => {
+    const bad = await call('confluence_inventory', { space_key: 'ENG', out_path: join(folder, 'inv.txt') });
+    assert.equal(bad.isError, true);
+    const out = join(folder, 'once.json');
+    assert.equal((await call('confluence_inventory', { space_key: 'ENG', out_path: out, scan_mentions: false })).isError, false);
+    const second = await call('confluence_inventory', { space_key: 'ENG', out_path: out, scan_mentions: false });
+    assert.equal(second.isError, true);
+    assert.match(second.text, /already exists.*overwrite: true/);
+    assert.equal((await call('confluence_inventory', { space_key: 'ENG', out_path: out, scan_mentions: false, overwrite: true })).isError, false);
   });
 
   it('fails fast and clearly without Atlassian settings, and on a bad mapping file', async () => {
