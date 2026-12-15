@@ -1,0 +1,604 @@
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { adfAccountIds, adfToMarkdown, escapeText, warningKind } from './adf.js';
+import type { AdfContext } from './adf.js';
+import { absolutePath, importAttachment } from './attachments.js';
+import { chunkVersions } from './chunks.js';
+import { ConfluenceClient, mapLimit } from './confluence.js';
+import type { CfAttachment, CfComment, CfNode, CfPageVersion, CfVersionRef } from './confluence.js';
+import { describeError } from './errors.js';
+import { importId } from './ids.js';
+import { READ, run, spaceKeySchema } from './common.js';
+import { pagePath, Sophia, ToolInputError } from './sophia.js';
+import type { ImportVersion } from './sophia.js';
+import type { ToolConfig } from './tools.js';
+
+/** Sophia's page body limit (PAGE_BODY_MAX_BYTES); the server may be set lower. */
+export const PAGE_BODY_MAX_BYTES = 200_000;
+const PREVIEW_CHARS = 4000;
+const MB = 1024 * 1024;
+
+const NEEDS_CONFLUENCE =
+  'Reads Confluence over its REST API (read only) with ATLASSIAN_SITE_URL, ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN. ';
+
+// ----------------------------------------------------------------- mapping ----
+
+const mappingSchema = z.object({
+  people: z.record(z.string(), z.uuid()).default({}),
+  spaces: z.record(z.string(), z.string()).default({}),
+  jiraKeys: z.record(z.string(), z.string()).default({}),
+});
+
+export type Mapping = z.infer<typeof mappingSchema>;
+
+/** Reads and validates the mapping file: { people, spaces, jiraKeys }. */
+export async function loadMapping(given: string): Promise<Mapping> {
+  const path = absolutePath(given);
+  let raw: string;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch {
+    throw new ToolInputError(`Mapping file not found: ${path}. Give the absolute path of a JSON file on the machine running the Sophia MCP server.`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    throw new ToolInputError(`The mapping file ${path} is not valid JSON.`);
+  }
+  const parsed = mappingSchema.safeParse(json);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
+    throw new ToolInputError(
+      `The mapping file is not valid: ${issues.slice(0, 5).join('; ')}. Expected {"people": {"<accountId>": "<sophia user uuid>"}, "spaces": {"<CONFLUENCE_KEY>": "<SOPHIA_KEY>"}, "jiraKeys": {"<JIRA_KEY>": "<KANBIO_KEY>"}}.`,
+    );
+  }
+  return parsed.data;
+}
+
+function confluenceClient(config: ToolConfig): ConfluenceClient {
+  if (!config.atlassian) {
+    throw new ToolInputError(
+      'Confluence is not configured: set ATLASSIAN_SITE_URL, ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN in the MCP server environment (all three) and restart it. See the README for the token to create.',
+    );
+  }
+  return new ConfluenceClient(config.atlassian);
+}
+
+// ------------------------------------------------------------- page loading ----
+
+interface PageData {
+  versions: CfVersionRef[];
+  /** Parallel to `versions`; empty when bodies were not requested. */
+  bodies: CfPageVersion[];
+  attachments: CfAttachment[];
+  comments: CfComment[];
+}
+
+async function loadPage(client: ConfluenceClient, id: string, withBodies: boolean, concurrency: number): Promise<PageData> {
+  const versions = await client.versions(id);
+  const bodies = withBodies
+    ? await mapLimit(versions, concurrency, (version) => client.pageVersion(id, version.number))
+    : [];
+  const attachments = await client.attachments(id);
+  const footer = await client.footerComments(id);
+  const inline = await client.inlineComments(id);
+  return { versions, bodies, attachments, comments: [...footer, ...inline] };
+}
+
+/** Who is seen and where, to count people (inventory) and to explain a refusal (import). */
+class People {
+  readonly seen = new Map<string, { count: number; roles: string[] }>();
+
+  add(accountId: string | undefined, role: string): void {
+    if (!accountId) return;
+    const entry = this.seen.get(accountId) ?? { count: 0, roles: [] };
+    entry.count++;
+    if (entry.roles.length < 3 && !entry.roles.includes(role)) entry.roles.push(role);
+    this.seen.set(accountId, entry);
+  }
+}
+
+function contextFor(
+  client: ConfluenceClient,
+  mapping: Mapping,
+  attachments: CfAttachment[],
+  currentSpaceKey: string | undefined,
+  confluenceSpaceKey: string | undefined,
+  names: Record<string, string> = {},
+): AdfContext {
+  return {
+    people: mapping.people,
+    names,
+    attachments: new Map(
+      attachments.filter((a) => a.fileId).map((a) => [a.fileId, { sourceId: a.id, name: a.title }]),
+    ),
+    siteOrigins: [...client.siteOrigins],
+    spaces: confluenceSpaceKey && currentSpaceKey ? { [confluenceSpaceKey]: currentSpaceKey, ...mapping.spaces } : mapping.spaces,
+    jiraKeys: mapping.jiraKeys,
+    currentSpaceKey,
+  };
+}
+
+/** Display names of the mapped people whose mentions carry no text (read only; unknown names stay out). */
+async function mentionNames(client: ConfluenceClient, mapping: Mapping, docs: unknown[]): Promise<Record<string, string>> {
+  const ids = new Set<string>();
+  for (const doc of docs) for (const id of adfAccountIds(doc, true)) if (mapping.people[id]) ids.add(id);
+  const names: Record<string, string> = {};
+  await mapLimit([...ids], client.concurrency, async (id) => {
+    const { displayName } = await client.user(id);
+    if (displayName) names[id] = displayName;
+  });
+  return names;
+}
+
+const megabytes = (bytes: number) => `${Math.round((bytes / MB) * 10) / 10} MB`;
+
+/** "toc ×3" lines, biggest first. */
+function countKinds(warnings: Iterable<string>): string[] {
+  const counts = new Map<string, number>();
+  for (const warning of warnings) counts.set(warningKind(warning), (counts.get(warningKind(warning)) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${kind} ×${count}`);
+}
+
+/** A Sophia page uuid or a Confluence content id (digits). */
+const rootParentSchema = z
+  .string()
+  .trim()
+  .refine((value) => /^\d+$/.test(value) || z.uuid().safeParse(value).success, 'Expected a Sophia page uuid or a Confluence content id (digits).');
+
+// ------------------------------------------------------------------- tools ----
+
+export function registerConfluenceTools(server: McpServer, sophia: Sophia, config: ToolConfig): void {
+  server.registerTool(
+    'confluence_inventory',
+    {
+      title: 'Inventory a Confluence space',
+      description:
+        NEEDS_CONFLUENCE +
+        'Lists every current page and folder of a space in import order (parents before children) with author, dates, number of versions, attachments (count and bytes) and comments, the archived/trashed counts, and every person seen (authors of pages, versions, files and comments, and mentions) with display name, email when the profile shows it, and how many times they appear. It also reports the space name and its homepageId (the page to import first when everything goes into one Sophia space). Writes it all as JSON to out_path and answers only a short summary, so you can plan the migration (people mapping, order) without reading the data. It reads every version body to find mentions, so a big space takes a while (scan_mentions=false skips that). Writes nothing to Confluence or Sophia.',
+      inputSchema: {
+        space_key: z.string().trim().min(1).max(255).describe('Confluence space key, e.g. ENG (case sensitive).'),
+        out_path: z.string().trim().min(1).max(1024).regex(/\.json$/i, 'out_path must end in .json.').describe('Where to write the JSON file (absolute path ending in .json; folders are created). An existing file is not overwritten unless overwrite is true.'),
+        overwrite: z.boolean().default(false).describe('Allow replacing an existing out_path file.'),
+        scan_mentions: z.boolean().default(true).describe('Read every version body to find @mentions (slower, more complete people list).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (input) =>
+      run(async () => {
+        const outFile = absolutePath(input.out_path);
+        if (!input.overwrite && (await stat(outFile).then(() => true, () => false))) {
+          throw new ToolInputError(`${outFile} already exists. Nothing was written. Pick another out_path or pass overwrite: true.`);
+        }
+        const client = confluenceClient(config);
+        const space = await client.space(input.space_key);
+        const pages = await client.spacePages(space.id, 'current');
+        const count = async (status: 'archived' | 'trashed') => {
+          try {
+            return (await client.spacePages(space.id, status)).length;
+          } catch {
+            return null;
+          }
+        };
+        const archived = await count('archived');
+        const trashed = await count('trashed');
+
+        // Folders show up only as parents: follow them up until none is new.
+        const nodes = new Map<string, CfNode>(pages.map((page) => [page.id, page]));
+        for (let pending = missingFolders(nodes); pending.length > 0; pending = missingFolders(nodes)) {
+          for (const folder of await mapLimit(pending, client.concurrency, (id) => client.folder(id))) nodes.set(folder.id, folder);
+        }
+        const ordered = importOrder([...nodes.values()]);
+
+        const people = new People();
+        const rows = await mapLimit(ordered, client.concurrency, async (item) => {
+          people.add(item.authorId, 'author');
+          if (item.type === 'folder') {
+            return { ...rowOf(item), versionCount: 1, attachmentCount: 0, attachmentBytes: 0, footerCommentCount: 0, inlineCommentCount: 0 };
+          }
+          const data = await loadPage(client, item.id, input.scan_mentions, 1);
+          for (const version of data.versions) people.add(version.authorId, 'version author');
+          for (const attachment of data.attachments) people.add(attachment.authorId, 'attachment uploader');
+          for (const comment of data.comments) {
+            people.add(comment.authorId, 'comment author');
+            for (const id of adfAccountIds(comment.adf)) people.add(id, 'mention');
+          }
+          for (const body of data.bodies) for (const id of adfAccountIds(body.adf)) people.add(id, 'mention');
+          return {
+            ...rowOf(item),
+            versionCount: data.versions.length,
+            attachmentCount: data.attachments.length,
+            attachmentBytes: data.attachments.reduce((sum, a) => sum + a.fileSize, 0),
+            footerCommentCount: data.comments.filter((c) => c.kind === 'footer').length,
+            inlineCommentCount: data.comments.filter((c) => c.kind === 'inline').length,
+          };
+        });
+
+        const accountIds = [...people.seen.keys()];
+        const users = await mapLimit(accountIds, client.concurrency, (id) => client.user(id));
+        const peopleRows = users
+          .map((user) => ({ ...user, seen: people.seen.get(user.accountId)?.count ?? 0 }))
+          .sort((a, b) => b.seen - a.seen);
+
+        const sum = (pick: (row: (typeof rows)[number]) => number) => rows.reduce((total, row) => total + pick(row), 0);
+        const totals = {
+          pages: rows.filter((row) => row.type === 'page').length,
+          folders: rows.filter((row) => row.type === 'folder').length,
+          archived,
+          trashed,
+          versions: sum((row) => row.versionCount),
+          attachments: sum((row) => row.attachmentCount),
+          attachmentBytes: sum((row) => row.attachmentBytes),
+          footerComments: sum((row) => row.footerCommentCount),
+          inlineComments: sum((row) => row.inlineCommentCount),
+        };
+        const path = outFile;
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(
+          path,
+          JSON.stringify({ generatedAt: new Date().toISOString(), space, totals, items: rows, people: peopleRows }, null, 2),
+          'utf8',
+        );
+        return [
+          `Space ${space.key} (${space.name}), homepage ${space.homepageId || 'unknown'}: ${totals.pages} pages, ${totals.folders} folders · archived ${archived ?? '?'}, trashed ${trashed ?? '?'}`,
+          `${totals.versions} versions · ${totals.attachments} files (${megabytes(totals.attachmentBytes)}) · ${totals.footerComments + totals.inlineComments} comments (${totals.footerComments} footer, ${totals.inlineComments} inline)`,
+          `${peopleRows.length} people (${peopleRows.filter((p) => p.email).length} with a visible email)${input.scan_mentions ? '' : '; mentions NOT scanned'}`,
+          `Written to ${path}`,
+        ].join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'confluence_preview',
+    {
+      title: 'Preview a Confluence page as Sophia Markdown',
+      description:
+        NEEDS_CONFLUENCE +
+        'Converts one page (or one version of it) to Sophia Markdown with the same code the import uses, and shows the result with the conversion warnings (dropped macros, unmapped people, missing files, links left as they were). Truncated to about 4000 characters. Use it to check the conversion before importing. Writes nothing.',
+      inputSchema: {
+        page_id: z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.').describe('Confluence page id.'),
+        version: z.number().int().min(1).optional().describe('Version number; default the current one.'),
+        mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file (people, spaces, jiraKeys).'),
+      },
+      annotations: { ...READ, openWorldHint: true },
+    },
+    (input) =>
+      run(async () => {
+        const client = confluenceClient(config);
+        const mapping = await loadMapping(input.mapping_path);
+        const page = await client.page(input.page_id);
+        const confluenceSpace = await client.spaceKeyOf(page.spaceId);
+        const [body, attachments] = await Promise.all([client.pageVersion(input.page_id, input.version), client.attachments(input.page_id)]);
+        const names = await mentionNames(client, mapping, [body.adf]);
+        const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace, names);
+        const { markdown, warnings } = adfToMarkdown(body.adf, ctx, 'page');
+        const unique = [...new Set(warnings)];
+        const cut = markdown.length > PREVIEW_CHARS;
+        return [
+          `"${body.title}" · page ${input.page_id} · version ${input.version ?? `${page.version.number} (current)`} · ${Buffer.byteLength(markdown)} bytes · ${unique.length} warning(s)`,
+          unique.length > 0 ? `Warnings: ${countKinds(unique).join(', ')}\n${unique.slice(0, 10).map((w) => `- ${w}`).join('\n')}` : 'Warnings: none',
+          '--- markdown ---',
+          cut ? `${markdown.slice(0, PREVIEW_CHARS)}\n… (cut: ${markdown.length - PREVIEW_CHARS} more characters)` : markdown,
+        ].join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'import_confluence_page',
+    {
+      title: 'Import a Confluence page or folder into Sophia (import)',
+      description:
+        NEEDS_CONFLUENCE +
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Idempotent: running it again only appends versions the page does not have yet; files and comments are matched by their Confluence id. Answers a short summary with warning counts. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+      inputSchema: {
+        content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
+        content_type: z.enum(['page', 'folder']),
+        space_key: spaceKeySchema.describe('SOPHIA space key to import into (not the Confluence key).'),
+        mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file: {"people": {accountId: sophiaUserUuid}, "spaces": {CONFLUENCE_KEY: SOPHIA_KEY}, "jiraKeys": {JIRA_KEY: KANBIO_KEY}}.'),
+        title: z.string().trim().min(1).max(200).optional().describe('Optional. Replaces the title of EVERY version it sends (pages and folders), so the history shows no title change, e.g. to name a space homepage after its space. On a re-run it applies to the appended versions too. Omit it to keep the Confluence titles.'),
+        root_parent_id: rootParentSchema.optional().describe('Optional. Parent used ONLY when the Confluence page/folder has no page/folder parent (otherwise ignored): a Sophia page uuid, or the Confluence content id (digits) of a page already imported. A Confluence id that is not imported yet is refused and nothing is written. Without it a top-level item goes to the root of the space.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (input) => run(() => importContent(sophia, config, input)),
+  );
+}
+
+// -------------------------------------------------------------- inventory ----
+
+function rowOf(item: CfNode) {
+  return {
+    id: item.id,
+    type: item.type,
+    title: item.title,
+    parentId: item.parentId,
+    parentType: item.parentType,
+    authorId: item.authorId ?? null,
+    createdAt: item.createdAt ?? null,
+  };
+}
+
+/** Folder ids that are a parent of something but are not in the map yet. */
+function missingFolders(nodes: Map<string, CfNode>): string[] {
+  const missing = new Set<string>();
+  for (const item of nodes.values()) {
+    if (item.parentType === 'folder' && item.parentId && !nodes.has(item.parentId)) missing.add(item.parentId);
+  }
+  return [...missing];
+}
+
+/** Parents before children, siblings in the order the API gave them. */
+export function importOrder(items: CfNode[]): CfNode[] {
+  const ids = new Set(items.map((item) => item.id));
+  const children = new Map<string | null, CfNode[]>();
+  for (const item of items) {
+    const parent = item.parentId && ids.has(item.parentId) ? item.parentId : null;
+    const list = children.get(parent) ?? [];
+    list.push(item);
+    children.set(parent, list);
+  }
+  const out: CfNode[] = [];
+  const seen = new Set<string>();
+  const walk = (parent: string | null) => {
+    for (const item of children.get(parent) ?? []) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+      walk(item.id);
+    }
+  };
+  walk(null);
+  // Anything left sits in a parent cycle: keep it rather than lose it.
+  for (const item of items) if (!seen.has(item.id)) out.push(item);
+  return out;
+}
+
+// ----------------------------------------------------------------- import ----
+
+interface ImportInput {
+  content_id: string;
+  content_type: 'page' | 'folder';
+  space_key: string;
+  mapping_path: string;
+  title?: string;
+  root_parent_id?: string;
+}
+
+async function importContent(sophia: Sophia, config: ToolConfig, input: ImportInput): Promise<string> {
+  const client = confluenceClient(config);
+  const mapping = await loadMapping(input.mapping_path);
+  const isFolder = input.content_type === 'folder';
+
+  // 1. What Confluence has.
+  const info = isFolder ? await client.folder(input.content_id) : await client.page(input.content_id);
+  const title = input.title ?? (info.title || `Untitled ${input.content_id}`);
+  const parentId = info.parentId && (info.parentType === 'page' || info.parentType === 'folder') ? info.parentId : null;
+
+  // 2. The parent has to be there already (no writes yet).
+  let parentSophiaId: string | undefined;
+  if (parentId) {
+    const [row] = await sophia.importMap('confluence_page', [parentId]);
+    if (!row) {
+      throw new ToolInputError(
+        `The parent of "${title}" (Confluence ${info.parentType} ${parentId}) is not imported yet. Import it first with import_confluence_page (content_type "${info.parentType}", content_id "${parentId}"), then this one. Nothing was written.`,
+      );
+    }
+    parentSophiaId = row.entityId;
+  } else if (input.root_parent_id) {
+    parentSophiaId = await resolveRootParent(sophia, input.root_parent_id, title);
+  }
+
+  let confluenceSpace: string | undefined;
+  let data: PageData;
+  if (isFolder) {
+    data = { versions: [], bodies: [], attachments: [], comments: [] };
+  } else {
+    const pageInfo = info as Awaited<ReturnType<ConfluenceClient['page']>>;
+    confluenceSpace = await client.spaceKeyOf(pageInfo.spaceId);
+    data = await loadPage(client, input.content_id, true, client.concurrency);
+    if (data.versions.length === 0) throw new ToolInputError(`Confluence page ${input.content_id} has no versions to import.`);
+  }
+
+  // 3. Everybody the page needs must be mapped, before anything is written.
+  const people = new People();
+  if (isFolder) {
+    people.add(info.authorId, 'folder author');
+  } else {
+    people.add(data.versions[0].authorId ?? info.authorId, 'page creator');
+    for (const version of data.versions) people.add(version.authorId, `author of version ${version.number}`);
+    for (const attachment of data.attachments) people.add(attachment.authorId, `uploader of "${attachment.title}"`);
+    for (const comment of data.comments) {
+      people.add(comment.authorId, `author of ${comment.kind} comment ${comment.id}`);
+      for (const id of adfAccountIds(comment.adf)) people.add(id, `mentioned in comment ${comment.id}`);
+    }
+    data.bodies.forEach((body, index) => {
+      for (const id of adfAccountIds(body.adf)) people.add(id, `mentioned in version ${data.versions[index].number}`);
+    });
+  }
+  const unmapped = [...people.seen].filter(([id]) => !mapping.people[id]);
+  const noAuthor = !isFolder && (data.comments.some((c) => !c.authorId) || data.attachments.some((a) => !a.authorId));
+  if (unmapped.length > 0) {
+    const lines = unmapped.slice(0, 30).map(([id, entry]) => `- ${id} (${entry.roles.join('; ')})`);
+    throw new ToolInputError(
+      `${unmapped.length} person(s) needed by "${title}" are not in mapping.people, so NOTHING was written:\n${lines.join('\n')}${unmapped.length > 30 ? `\n… ${unmapped.length - 30} more` : ''}\nAdd them to the mapping file (accountId → Sophia user id; import_ensure_user creates people) and run this again.`,
+    );
+  }
+  if (noAuthor) {
+    throw new ToolInputError(`A file or comment of "${title}" has no author in Confluence, so it cannot be attributed to anybody. Nothing was written.`);
+  }
+
+  // 4. Convert (no writes yet): a version too big stops everything here.
+  const warnings = new Set<string>();
+  if (info.parentId && !parentId) {
+    warnings.add(`parent not page or folder: ${info.parentType ?? 'unknown'} ${info.parentId} cannot be imported, so the page went ${parentSophiaId ? 'under root_parent_id' : 'to the root of the space'}`);
+  }
+  let importVersions: ImportVersion[];
+  const names = await mentionNames(client, mapping, [...data.bodies.map((b) => b.adf), ...data.comments.map((c) => c.adf)]);
+  const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace, names);
+  const pageCreatedAt = data.versions[0]?.createdAt ?? info.createdAt;
+  if (isFolder) {
+    if (!info.authorId || !info.createdAt) throw new ToolInputError(`Confluence folder ${input.content_id} has no author or date; cannot import it.`);
+    importVersions = [{ title, body: '', authorUserId: mapping.people[info.authorId], authoredAt: info.createdAt }];
+  } else {
+    importVersions = data.versions.map((version, index) => {
+      const converted = adfToMarkdown(data.bodies[index].adf, ctx, 'page');
+      for (const warning of converted.warnings) warnings.add(warning);
+      const bytes = Buffer.byteLength(converted.markdown, 'utf8');
+      if (bytes > PAGE_BODY_MAX_BYTES) {
+        throw new ToolInputError(
+          `Version ${version.number} of "${title}" converts to ${Math.round(bytes / 1000)} kB, over Sophia's ${PAGE_BODY_MAX_BYTES / 1000} kB page limit. Nothing was written. Shorten or split that page in Confluence (or skip it) and try again.`,
+        );
+      }
+      const authorId = version.authorId ?? info.authorId;
+      if (!authorId || !version.createdAt) throw new ToolInputError(`Version ${version.number} of "${title}" has no author or date in Confluence.`);
+      return {
+        title: input.title ?? (data.bodies[index].title || title),
+        body: converted.markdown,
+        authorUserId: mapping.people[authorId],
+        authoredAt: version.createdAt,
+      };
+    });
+  }
+  const creatorId = isFolder ? info.authorId : (data.versions[0].authorId ?? info.authorId);
+  if (!creatorId || !pageCreatedAt) throw new ToolInputError(`"${title}" has no creator or creation date in Confluence.`);
+
+  // 5. Page and versions (idempotent: only what is missing is sent).
+  const pageId = importId('confluence_page', input.content_id);
+  const [existing] = await sophia.importMap('confluence_page', [input.content_id]);
+  let alreadyThere = 0;
+  let sent = 0;
+  if (existing) {
+    alreadyThere = Math.min((await sophia.page(existing.entityId)).version, importVersions.length);
+    sent = await appendVersions(sophia, existing.entityId, importVersions.slice(alreadyThere), title);
+  } else {
+    const [first, ...rest] = chunkVersions(importVersions);
+    const { created } = await sophia.importPage(input.space_key, {
+      id: pageId,
+      sourceId: input.content_id,
+      parentPageId: parentSophiaId,
+      createdByUserId: mapping.people[creatorId],
+      createdAt: pageCreatedAt,
+      versions: first,
+    });
+    if (created) {
+      sent = first.length;
+      try {
+        for (const chunk of rest) {
+          await sophia.importVersions(pageId, chunk);
+          sent += chunk.length;
+        }
+      } catch (error) {
+        throw new ToolInputError(
+          `${describeError(error)}\nProgress: page ${pageId} was created but only ${sent} of ${importVersions.length} versions got in. Run import_confluence_page again for the same page: it appends the missing ones.`,
+        );
+      }
+    } else {
+      alreadyThere = importVersions.length;
+    }
+  }
+
+  // 6. Files, then comments.
+  const failures: string[] = [];
+  let filesNew = 0;
+  let filesKnown = 0;
+  for (const attachment of data.attachments) {
+    try {
+      const result = await importAttachment(sophia, config, {
+        pageId,
+        id: importId('confluence_attachment', attachment.id),
+        sourceId: attachment.id,
+        url: client.downloadUrl(input.content_id, attachment.id),
+        fileName: attachment.title,
+        contentType: attachment.mediaType,
+        uploadedByUserId: mapping.people[attachment.authorId as string],
+        createdAt: attachment.createdAt ?? pageCreatedAt,
+      });
+      if (result.created) filesNew++;
+      else filesKnown++;
+    } catch (error) {
+      failures.push(`file "${attachment.title}": ${describeError(error)}`);
+    }
+  }
+
+  let commentsNew = 0;
+  let commentsKnown = 0;
+  const sophiaComments = new Map<string, string>();
+  for (const comment of data.comments) {
+    const converted = adfToMarkdown(comment.adf, ctx, 'comment');
+    for (const warning of converted.warnings) warnings.add(warning);
+    const quoted = comment.selection?.replace(/\s+/g, ' ').trim();
+    const body = [quoted ? `> ${escapeText(quoted)}` : '', converted.markdown].filter(Boolean).join('\n\n') || '(no text)';
+    const parentCommentId = comment.parentId ? sophiaComments.get(comment.parentId) : undefined;
+    if (comment.parentId && !parentCommentId) {
+      // Its parent did not get in: a reply imported now would stay a top-level comment forever.
+      failures.push(`${comment.kind} comment ${comment.id}: skipped because its parent comment ${comment.parentId} was not imported; run it again`);
+      continue;
+    }
+    try {
+      const result = await sophia.importComment(pageId, {
+        sourceId: comment.id,
+        parentCommentId,
+        body,
+        authorUserId: mapping.people[comment.authorId as string],
+        createdAt: comment.createdAt ?? importVersions[importVersions.length - 1].authoredAt,
+      });
+      sophiaComments.set(comment.id, result.comment.id);
+      if (result.created) commentsNew++;
+      else commentsKnown++;
+    } catch (error) {
+      failures.push(`${comment.kind} comment ${comment.id}: ${describeError(error)}`);
+    }
+  }
+
+  // 7. Report.
+  const { missingAttachments } = isFolder ? { missingAttachments: [] } : await sophia.importCheck(pageId);
+  const unique = [...warnings];
+  const lines = [
+    `${existing ? 'Existing' : 'Imported'} ${input.content_type} "${title}" (Confluence ${input.content_id}) → ${pageId} · ${pagePath(input.space_key, pageId)}`,
+    `versions: ${sent} imported, ${alreadyThere} already there`,
+    `files: ${filesNew} imported, ${filesKnown} already there${data.attachments.length === 0 ? '' : `, ${missingAttachments.length} referenced file(s) not ready`}`,
+    `comments: ${commentsNew} imported, ${commentsKnown} already there`,
+  ];
+  if (failures.length > 0) {
+    lines.push(`FAILED (${failures.length}); run it again to retry only these:`, ...failures.slice(0, 5).map((f) => `- ${f}`));
+  }
+  lines.push(
+    unique.length > 0
+      ? `warnings: ${countKinds(unique).join(', ')}\nfirst ${Math.min(5, unique.length)}: ${unique.slice(0, 5).join(' | ')}`
+      : 'warnings: none',
+  );
+  // Everything above was written; the error flag makes sure the caller does not miss the failures.
+  if (failures.length > 0) throw new ToolInputError(`FAILED: ${failures.length} item(s) of "${title}" did not import. What WAS written:\n${lines.join('\n')}`);
+  return lines.join('\n');
+}
+
+/** Appends versions to an existing page, in requests small enough for the API. Returns how many went in. */
+/** The parent for an item with no Confluence parent: a Sophia uuid as it is, or the Sophia id of an imported Confluence page. */
+async function resolveRootParent(sophia: Sophia, rootParentId: string, title: string): Promise<string> {
+  if (!/^\d+$/.test(rootParentId)) return rootParentId;
+  const [row] = await sophia.importMap('confluence_page', [rootParentId]);
+  if (!row) {
+    throw new ToolInputError(
+      `root_parent_id ${rootParentId} (the parent for "${title}") is a Confluence id that is not imported yet. Import that page first with import_confluence_page, then this one. Nothing was written.`,
+    );
+  }
+  return row.entityId;
+}
+
+async function appendVersions(sophia: Sophia, pageId: string, versions: ImportVersion[], title: string): Promise<number> {
+  let sent = 0;
+  try {
+    for (const chunk of chunkVersions(versions)) {
+      await sophia.importVersions(pageId, chunk);
+      sent += chunk.length;
+    }
+  } catch (error) {
+    throw new ToolInputError(
+      `${describeError(error)}\nProgress: ${sent} of ${versions.length} missing versions of "${title}" were added. Run it again to add the rest.`,
+    );
+  }
+  return sent;
+}

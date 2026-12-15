@@ -1,11 +1,22 @@
 /** Minimal client for the Sophia REST API, authenticated with a personal API token. */
 
-/** Credentials to read Confluence attachments (read only). They go to that site and nowhere else. */
+/** Credentials to read Confluence (read only). They go to that origin and nowhere else. */
 export interface AtlassianConfig {
-  /** Origin of the site, e.g. https://example.atlassian.net */
+  /** Origin the credentials are sent to: the site (https://example.atlassian.net) or the gateway (https://api.atlassian.com). */
   origin: string;
   email: string;
   apiToken: string;
+  /**
+   * Path in front of /wiki: empty for a site, `/ex/confluence/<cloudId>` for
+   * Atlassian's gateway (scoped tokens). Never shown to the user.
+   */
+  basePath?: string;
+  /** Timeout of each Confluence request, in ms (CONFLUENCE_TIMEOUT_MS). */
+  timeoutMs?: number;
+  /** Retries after a 429/503 (CONFLUENCE_MAX_RETRIES). */
+  maxRetries?: number;
+  /** Parallel version-body downloads (CONFLUENCE_CONCURRENCY). */
+  concurrency?: number;
 }
 
 export interface SophiaConfig {
@@ -120,7 +131,13 @@ export function readConfig(
       try {
         const url = new URL(site);
         if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol');
-        atlassian = { origin: url.origin, email, apiToken };
+        atlassian = {
+          origin: url.origin,
+          email,
+          apiToken,
+          basePath: atlassianBasePath(url),
+          ...confluenceLimits(env, problems),
+        };
       } catch {
         problems.push(`ATLASSIAN_SITE_URL is not a valid URL: ${site}`);
       }
@@ -128,6 +145,33 @@ export function readConfig(
   }
   if (problems.length > 0 || !token) return { config: null, problems };
   return { config: { apiUrl, token, webUrl, maxFileBytes, atlassian }, problems: [] };
+}
+
+/**
+ * Atlassian's gateway for scoped tokens is https://api.atlassian.com/ex/confluence/<cloudId>;
+ * a site is https://x.atlassian.net, with or without /wiki. Returns the path in front of /wiki.
+ */
+function atlassianBasePath(url: URL): string {
+  const gateway = /^\/ex\/confluence\/[^/]+/.exec(url.pathname);
+  return url.hostname === 'api.atlassian.com' && gateway ? gateway[0] : '';
+}
+
+function confluenceLimits(env: NodeJS.ProcessEnv, problems: string[]) {
+  const read = (name: string, fallback: number, min: number, max: number) => {
+    const raw = env[name]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < min || value > max) {
+      problems.push(`${name} must be a whole number between ${min} and ${max}.`);
+      return fallback;
+    }
+    return value;
+  };
+  return {
+    timeoutMs: read('CONFLUENCE_TIMEOUT_MS', 30_000, 1000, 600_000),
+    maxRetries: read('CONFLUENCE_MAX_RETRIES', 5, 0, 20),
+    concurrency: read('CONFLUENCE_CONCURRENCY', 4, 1, 16),
+  };
 }
 
 /** https://host/sophia/api → https://host/sophia; https://host/api → https://host/sophia. */
