@@ -16,6 +16,9 @@ import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import { READ, run, spaceKeySchema } from './common.js';
 import { pagePath, Sophia, ToolInputError } from './sophia.js';
+import { FeatureTally, LabelTally, scanAdf } from './feature-scan.js';
+import { downloadSpaceLogo, shownPath } from './space-logo.js';
+import type { RemoteLogo } from './space-logo.js';
 import type { ImportVersion } from './sophia.js';
 import type { ToolConfig } from './tools.js';
 
@@ -228,11 +231,20 @@ function coverAttachment(attachments: CfAttachment[], id: string): CfAttachment 
   return attachments.find((a) => a.fileId === id || a.id === id || a.id === `att${id}`);
 }
 
+/** What the space logo is: a file of the homepage, one to download from the site, or nothing (with the reason). */
+export interface SpaceLogo {
+  attachment?: CfAttachment;
+  remote?: RemoteLogo;
+  reason?: string;
+}
+
 /**
- * The attachment of the homepage that is the logo of its space, or why there is none. Skips the default logos
- * (`/images/...`, `default-space-logo`) and personal spaces (`~key`: the icon is the user's avatar).
+ * The space logo of a homepage. Skips the default logos (`/images/...`, `default-space-logo`) and personal
+ * spaces (`~key`: the icon is the user's avatar). A logo that is a file of the homepage is that attachment; any
+ * other logo (the usual case in Confluence Cloud: an attachment of the hidden space description, or a path of
+ * a shape not seen before) is returned as `remote` to download.
  */
-export function spaceLogo(space: CfSpaceDetail, homepageId: string, attachments: CfAttachment[]): { attachment?: CfAttachment; reason?: string } {
+export function spaceLogo(space: CfSpaceDetail, homepageId: string, attachments: CfAttachment[]): SpaceLogo {
   if (space.key.startsWith('~') || space.type === 'personal') return { reason: 'personal space' };
   if (!space.iconPath) return { reason: 'no logo' };
   let path = space.iconPath;
@@ -243,15 +255,18 @@ export function spaceLogo(space: CfSpaceDetail, homepageId: string, attachments:
   }
   if (/^(\/wiki)?\/images\//.test(path) || space.iconPath.includes('default-space-logo')) return { reason: 'default logo' };
   const match = /\/download\/attachments\/(\d+)\/([^/?#]+)/.exec(path);
-  if (!match || match[1] !== homepageId) return { reason: 'logo is not a file of the homepage' };
+  if (!match) return { remote: { path: space.iconPath, known: false } };
   let name = match[2];
   try {
     name = decodeURIComponent(name);
   } catch {
     /* keep it */
   }
-  const found = attachments.find((a) => a.title === name || a.id === name || a.id === `att${name}`);
-  return found ? { attachment: found } : { reason: `logo file "${name.slice(0, 60)}" is not an attachment of the homepage` };
+  if (match[1] === homepageId) {
+    const found = attachments.find((a) => a.title === name || a.id === name || a.id === `att${name}`);
+    if (found) return { attachment: found };
+  }
+  return { remote: { path: space.iconPath, known: true, contentId: match[1], fileName: name } };
 }
 
 /** Display names of the mapped people whose mentions carry no text (read only; unknown names stay out). */
@@ -381,6 +396,78 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
           `${totals.versions} versions · ${totals.attachments} files (${megabytes(totals.attachmentBytes)}) · ${totals.footerComments + totals.inlineComments} comments (${totals.footerComments} footer, ${totals.inlineComments} inline)`,
           `${peopleRows.length} people (${peopleRows.filter((p) => p.email).length} with a visible email)${input.scan_mentions ? '' : '; mentions NOT scanned'}`,
           `Written to ${path}`,
+        ].join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'confluence_feature_scan',
+    {
+      title: 'Count the Confluence features a space or a list of pages uses',
+      description:
+        NEEDS_CONFLUENCE +
+        'Read only. Fetches ONLY the current version body of each current page of a space (space_key, personal ~keys included; folders are skipped) or of each page in page_ids (up to 500 ids, for archived pages), and counts, per feature, the total occurrences and the number of distinct pages, with up to 5 example pages (id and title). Features: every node and mark type, tables (header row/column, merged and colored cells, widths, layout, rich cells, dates/statuses/mentions in cells), layouts (columns and widths), panels, expands, media, text colors and other marks, status, dates, emoji (in headings, in cells, kinds), mentions, cards (hostname only), extensions (macro keys), heading levels, code languages, task and decision lists. Also reads the labels of each page (names and prefixes global/my/team: how many pages have labels, and which). Writes JSON to out_path and answers the top 25 features by number of pages. It never writes body text, link paths, emails or account ids. Writes nothing to Confluence or Sophia.',
+      inputSchema: {
+        space_key: z.string().trim().min(1).max(255).optional().describe('Confluence space key (case sensitive; personal spaces start with ~). Give this or page_ids.'),
+        page_ids: z.array(z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.')).min(1).max(500).optional().describe('Confluence page ids (up to 500), e.g. archived pages. Give this or space_key.'),
+        out_path: z.string().trim().min(1).max(1024).regex(/\.json$/i, 'out_path must end in .json.').describe('Where to write the JSON file (absolute path ending in .json; folders are created). An existing file is not overwritten unless overwrite is true.'),
+        overwrite: z.boolean().default(false).describe('Allow replacing an existing out_path file.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (input) =>
+      run(async () => {
+        if (!input.space_key === !input.page_ids) throw new ToolInputError('Give exactly one of space_key or page_ids.');
+        const outFile = absolutePath(input.out_path);
+        if (!input.overwrite && (await stat(outFile).then(() => true, () => false))) {
+          throw new ToolInputError(`${outFile} already exists. Nothing was written. Pick another out_path or pass overwrite: true.`);
+        }
+        const client = confluenceClient(config, titleCache);
+        let source: { key: string; name: string } | 'page_ids';
+        let targets: { id: string; title?: string }[];
+        if (input.space_key) {
+          const space = await client.space(input.space_key);
+          source = { key: space.key, name: space.name };
+          targets = (await client.spacePages(space.id, 'current')).filter((node) => node.type === 'page').map((node) => ({ id: node.id, title: node.title }));
+        } else {
+          source = 'page_ids';
+          targets = [...new Set(input.page_ids)].map((id) => ({ id }));
+        }
+        const tally = new FeatureTally();
+        const labelTally = new LabelTally();
+        const failed: { id: string; reason: string }[] = [];
+        let scanned = 0;
+        await mapLimit(targets, client.concurrency, async (target) => {
+          let title = target.title ?? '';
+          try {
+            const body = await client.pageVersion(target.id);
+            title = target.title ?? body.title;
+            tally.add({ id: target.id, title }, scanAdf(body.adf));
+            scanned++;
+          } catch (error) {
+            failed.push({ id: target.id, reason: describeError(error).slice(0, 160) });
+            return;
+          }
+          try {
+            labelTally.add(await client.labels(target.id));
+          } catch (error) {
+            failed.push({ id: target.id, reason: `labels: ${error instanceof ConfluenceError && error.status ? error.status : 'error'}` });
+          }
+        });
+        failed.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
+        await mkdir(dirname(outFile), { recursive: true });
+        await writeFile(
+          outFile,
+          JSON.stringify({ generatedAt: new Date().toISOString(), space: source, pagesScanned: scanned, pagesFailed: failed, labels: labelTally, features: tally }, null, 2),
+          'utf8',
+        );
+        const top = tally.sorted().slice(0, 25).map(([name, stats]) => `${name}: ${stats.pages} pages, ${stats.total} total`);
+        return [
+          `${source === 'page_ids' ? 'Page list' : `Space ${source.key} (${source.name})`}: ${scanned} pages scanned, ${failed.length} failed${failed.length ? ` (first: ${failed[0].id} ${failed[0].reason})` : ''}`,
+          `labels: ${labelTally.pagesWithLabels} pages with labels, ${labelTally.labelsTotal} in total (${Object.entries(labelTally.toJSON().prefixes).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'})`,
+          `${tally.features.size} distinct features. Top ${top.length} by number of pages:`,
+          ...top,
+          `Written to ${outFile}`,
         ].join('\n');
       }),
   );
@@ -583,7 +670,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   // Title emoji, cover and space logo (reads only; a property that cannot be read or understood is a warning).
   let emoji: string | undefined;
   let cover: CoverSpec | undefined;
-  let logo: { attachment?: CfAttachment; reason?: string } = { reason: 'not the homepage of its space' };
+  let logo: SpaceLogo = { reason: 'not the homepage of its space' };
   if (!isFolder) {
     const pageInfo = info as Awaited<ReturnType<ConfluenceClient['page']>>;
     const emojiValue = await readProperty(client, input.content_id, EMOJI_PROPERTY, warnings);
@@ -596,7 +683,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     for (const warning of parsed.warnings) warnings.add(warning);
     if (spaceDetail && spaceDetail.homepageId === input.content_id) {
       logo = spaceLogo(spaceDetail, input.content_id, data.attachments);
-      if (logo.reason?.startsWith('logo ')) warnings.add(`space logo skipped: ${logo.reason}`);
+      if (logo.remote && !logo.remote.known) warnings.add(`space logo path has an unknown shape: ${shownPath(logo.remote.path)}`);
     }
   }
   const pageCreatedAt = data.versions[0]?.createdAt ?? info.createdAt;
@@ -694,7 +781,10 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
       cover, pageId, contentId: input.content_id, attachments: data.attachments, imported: importedFiles,
       uploaderUserId: mapping.people[creatorId], createdAt: pageCreatedAt, warnings, failures,
     });
-    iconLine = await applyIcon(sophia, pageId, logo, importedFiles, failures, warnings);
+    iconLine = await applyIcon(sophia, config, client, {
+      logo, pageId, imported: importedFiles, uploaderUserId: mapping.people[creatorId], createdAt: pageCreatedAt,
+      spaceId: spaceDetail?.id ?? '', failures, warnings,
+    });
   }
 
   let commentsNew = 0;
@@ -823,20 +913,71 @@ function isRetriable(error: unknown): boolean {
   return !(error instanceof SophiaApiError && error.status >= 400 && error.status < 500 && error.status !== 429);
 }
 
-/** Sets the space logo as the page icon (homepages only); returns the summary line. */
+/**
+ * Sets the space logo as the page icon (homepages only); returns the summary line. A logo that is a file of the
+ * homepage is already imported with the other files; any other is downloaded from the site and imported as one
+ * more file (source id `space-logo:<spaceId>`, uploaded by the page creator on the page creation date). Problems
+ * with the logo are warnings, like the cover.
+ */
 async function applyIcon(
   sophia: Sophia,
-  pageId: string,
-  logo: { attachment?: CfAttachment; reason?: string },
-  imported: Set<string>,
-  failures: string[],
-  warnings: Set<string>,
+  config: ToolConfig,
+  client: ConfluenceClient,
+  args: {
+    logo: SpaceLogo;
+    pageId: string;
+    imported: Set<string>;
+    uploaderUserId: string;
+    createdAt: string;
+    spaceId: string;
+    failures: string[];
+    warnings: Set<string>;
+  },
 ): Promise<string> {
-  if (!logo.attachment) return 'icon: none';
-  if (!imported.has(logo.attachment.id)) return `icon: failed (the file "${logo.attachment.title}" did not import)`;
+  const { logo, warnings, failures } = args;
+  let attachmentId: string;
+  let line = 'icon: set';
+  if (logo.attachment) {
+    if (!args.imported.has(logo.attachment.id)) return `icon: failed (the file "${logo.attachment.title}" did not import)`;
+    attachmentId = importId('confluence_attachment', logo.attachment.id);
+  } else if (logo.remote) {
+    if (!config.atlassian) return 'icon: none';
+    const sourceId = `space-logo:${args.spaceId}`;
+    let file: PreparedFile;
+    try {
+      file = await downloadSpaceLogo(client, config.atlassian, logo.remote);
+    } catch (error) {
+      const why = describeError(error);
+      warnings.add(why.startsWith('space logo') ? why.slice(0, 160) : `space logo download failed: ${why.slice(0, 120)}`);
+      return `icon: failed (${why.slice(0, 200)})`;
+    }
+    try {
+      const result = await importAttachment(sophia, config, {
+        pageId: args.pageId,
+        id: importId('confluence_attachment', sourceId),
+        sourceId,
+        path: file.path,
+        fileName: file.name,
+        contentType: file.contentType,
+        uploadedByUserId: args.uploaderUserId,
+        createdAt: args.createdAt,
+      });
+      attachmentId = result.attachment.id;
+      line = 'icon: set (space logo)';
+    } catch (error) {
+      const why = describeError(error);
+      if (isRetriable(error)) failures.push(`icon: ${why}`);
+      else warnings.add(`space logo upload failed: ${why.slice(0, 120)}`);
+      return `icon: failed (could not import the logo: ${why.slice(0, 200)})`;
+    } finally {
+      await file.cleanup();
+    }
+  } else {
+    return 'icon: none';
+  }
   try {
-    await sophia.importSetIcon(pageId, importId('confluence_attachment', logo.attachment.id));
-    return 'icon: set';
+    await sophia.importSetIcon(args.pageId, attachmentId);
+    return line;
   } catch (error) {
     const why = describeError(error);
     if (isRetriable(error)) failures.push(`icon: ${why}`);

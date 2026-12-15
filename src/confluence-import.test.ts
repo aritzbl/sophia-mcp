@@ -260,9 +260,9 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     confluenceSeen = [];
   });
 
-  it('registers the three tools', async () => {
+  it('registers the four tools', async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['confluence_inventory', 'confluence_preview', 'import_confluence_page']);
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['confluence_feature_scan', 'confluence_inventory', 'confluence_preview', 'import_confluence_page']);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 80);
   });
 

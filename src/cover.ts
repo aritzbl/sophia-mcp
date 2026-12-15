@@ -173,6 +173,9 @@ export function sniffImage(head: Buffer): keyof typeof KNOWN | undefined {
   return undefined;
 }
 
+/** Content type and extension of a sniffed image kind. */
+export const imageKind = (kind: keyof typeof KNOWN): { type: string; ext: string } => KNOWN[kind];
+
 const DECLARED: Record<string, keyof typeof KNOWN> = {
   'image/png': 'png', 'image/jpeg': 'jpeg', 'image/jpg': 'jpeg', 'image/pjpeg': 'jpeg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg',
 };

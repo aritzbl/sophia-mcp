@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createServer, IncomingMessage, Server } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -84,8 +84,12 @@ describe('emoji, cover and logo parsing', () => {
     assert.equal(spaceLogo(space({ iconPath: '/wiki/download/attachments/100/default-space-logo.png' }), '100', attachments).reason, 'default logo');
     assert.equal(spaceLogo(space({ key: '~abc', iconPath: '/download/attachments/100/logo%20one.png' }), '100', attachments).reason, 'personal space');
     assert.equal(spaceLogo(space({ iconPath: undefined }), '100', attachments).reason, 'no logo');
-    assert.match(spaceLogo(space({ iconPath: '/download/attachments/555/logo%20one.png' }), '100', attachments).reason ?? '', /not a file of the homepage/);
-    assert.match(spaceLogo(space({ iconPath: '/download/attachments/100/missing.png' }), '100', attachments).reason ?? '', /not an attachment of the homepage/);
+    // Anything else is a logo to download from the site.
+    const elsewhere = spaceLogo(space({ iconPath: '/download/attachments/555/logo%20one.png?version=2' }), '100', attachments);
+    assert.deepEqual(elsewhere.remote, { path: '/download/attachments/555/logo%20one.png?version=2', known: true, contentId: '555', fileName: 'logo one.png' });
+    assert.equal(elsewhere.attachment, undefined);
+    assert.equal(spaceLogo(space({ iconPath: '/download/attachments/100/missing.png' }), '100', attachments).remote?.contentId, '100');
+    assert.deepEqual(spaceLogo(space({ iconPath: '/some/odd/path' }), '100', attachments).remote, { path: '/some/odd/path', known: false });
   });
 });
 
@@ -196,6 +200,13 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     if (path === '/redirect/loop') return answer(302, undefined, { headers: { Location: `http://cover.test:${port}/redirect/loop` } });
     if (path === '/wiki/api/v2/pages/403') return answer(403);
     if (path.startsWith('/wiki/rest/api/content/') && path.endsWith('/download')) return answer(200, PNG, { raw: true, type: 'image/png' });
+    if (path === '/wiki/download/attachments/555/SPACE') return answer(200, PNG, { raw: true, type: 'image/png' });
+    if (path === '/wiki/download/attachments/555/page.html') return answer(200, Buffer.from('<html>login</html>'), { raw: true, type: 'text/html' });
+    if (path === '/wiki/download/attachments/555/fake.png') return answer(200, Buffer.from('<html>not a png</html>'), { raw: true, type: 'image/png' });
+    if (path === '/wiki/api/v2/pages/100/labels') return list([{ id: '1', name: 'howto', prefix: 'global' }, { id: '2', name: 'mine', prefix: 'my' }]);
+    if (path === '/wiki/api/v2/pages/200/labels') return answer(403);
+    if (path === '/wiki/api/v2/spaces') return list([space]);
+    if (path === '/wiki/api/v2/spaces/10/pages') return list([{ id: '100', title: 'Home', spaceId: '10', status: 'current' }, { id: '200', title: 'Plain page', spaceId: '10', status: 'current' }]);
     if (path === '/wiki/api/v2/spaces/10') return answer(200, space);
     const props = /^\/wiki\/api\/v2\/pages\/(\d+)\/properties$/.exec(path);
     if (props) {
@@ -612,5 +623,135 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     assert.equal(putCalls().length, 2);
     assert.match(again.text, /cover: set/);
     assert.match(again.text, /icon: set/);
+  });
+  describe('space logo that is not a file of the homepage', () => {
+    const logoUpload = () => sophia.writes().find((c) => c.path.endsWith('/attachments') && c.body?.sourceId === 'space-logo:10');
+    const logoPath = '/wiki/download/attachments/555/SPACE?version=2&modificationDate=1700000000000&api=v2';
+
+    it('downloads it from the site, imports it as a file of the homepage and sets the icon', async () => {
+      space = { ...space, icon: { path: logoPath } };
+      const result = await importPage('100');
+      assert.equal(result.isError, false, result.text);
+      const upload = logoUpload();
+      assert.ok(upload, 'the logo was reserved as a file of the homepage');
+      assert.equal(upload.path, `/import/pages/${importId('confluence_page', '100')}/attachments`);
+      assert.equal(upload.body?.id, importId('confluence_attachment', 'space-logo:10'));
+      assert.equal(upload.body?.fileName, 'space-logo.png');
+      assert.equal(upload.body?.contentType, 'image/png');
+      assert.equal(upload.body?.uploadedByUserId, U1);
+      assert.equal(upload.body?.createdAt, '2020-01-01T10:00:00.000Z');
+      const [icon] = putCalls();
+      assert.equal(icon.path, `/import/pages/${importId('confluence_page', '100')}/icon`);
+      assert.deepEqual(icon.body, { attachmentId: importId('confluence_attachment', 'space-logo:10') });
+      assert.match(result.text, /^icon: set \(space logo\)$/m);
+      assert.ok(seen.some((u) => u.startsWith('/wiki/download/attachments/555/SPACE?version=2')));
+      assert.doesNotMatch(result.text, /atl-secret-token/);
+    });
+
+    it('accepts an absolute URL on the site, rooted at the configured origin', async () => {
+      // The v2 API told us the site host (_links.base) while talking to the configured origin.
+      space = { ...space, icon: { path: 'https://x.atlassian.net/wiki/download/attachments/555/SPACE?api=v2' } };
+      const result = await importPage('100');
+      assert.match(result.text, /^icon: set \(space logo\)$/m, result.text);
+    });
+
+    it('refuses an absolute URL on another host', async () => {
+      space = { ...space, icon: { path: 'https://evil.test/download/attachments/555/SPACE?token=SECRET' } };
+      const result = await importPage('100');
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /^icon: failed/m);
+      assert.match(result.text, /another host/);
+      assert.doesNotMatch(result.text, /SECRET/);
+      assert.equal(logoUpload(), undefined);
+      assert.equal(putCalls().length, 0);
+      assert.ok(!seen.some((u) => u.includes('/download/attachments/555')));
+    });
+
+    it('refuses a download that is not an image (content type or bytes) and uploads nothing', async () => {
+      for (const name of ['page.html', 'fake.png']) {
+        sophia.reset();
+        space = { ...space, icon: { path: `/wiki/download/attachments/555/${name}` } };
+        const result = await importPage('100');
+        assert.equal(result.isError, false, result.text);
+        assert.match(result.text, /^icon: failed/m);
+        assert.match(result.text, /space logo not an image/);
+        assert.equal(logoUpload(), undefined);
+        assert.equal(putCalls().length, 0);
+      }
+    });
+
+    it('a path of an unknown shape is tried and the warning shows it without the query string', async () => {
+      space = { ...space, icon: { path: `/wiki/odd/shape/logo.png?token=SECRET&x=${'y'.repeat(200)}` } };
+      const result = await importPage('100');
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /space logo path has an unknown shape: \/wiki\/odd\/shape\/logo\.png(\s|\||$)/);
+      assert.doesNotMatch(result.text, /SECRET/);
+      assert.match(result.text, /^icon: failed/m);
+      assert.equal(putCalls().length, 0);
+    });
+
+    it('a 404 on the logo is a warning, not a failure of the page', async () => {
+      space = { ...space, icon: { path: '/wiki/download/attachments/555/gone.png' } };
+      const result = await importPage('100');
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /space logo download failed/);
+      assert.ok(created('100'));
+    });
+
+    it('runs again without a second upload and sets the icon again', async () => {
+      space = { ...space, icon: { path: logoPath } };
+      await importPage('100');
+      const uploads = sophia.puts; // the three files of the homepage plus the logo
+      assert.equal(uploads, 4);
+      sophia.calls = [];
+      const again = await importPage('100');
+      assert.equal(again.isError, false, again.text);
+      assert.equal(sophia.puts, uploads, 'no second upload');
+      assert.equal(putCalls().length, 1);
+      assert.match(again.text, /^icon: set \(space logo\)$/m);
+    });
+  });
+  describe('confluence_feature_scan', () => {
+    let out = '';
+    beforeEach(async () => {
+      out = join(await mkdtemp(join(tmpdir(), 'sophia-mcp-scan-')), 'scan.json');
+    });
+    const scan = (args: Record<string, unknown>) => call('confluence_feature_scan', { out_path: out, ...args });
+
+    it('scans a list of page ids, reports failures and writes only structure', async () => {
+      const result = await scan({ page_ids: ['100', '200', '999', '100'] });
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /2 pages scanned, 2 failed/);
+      assert.match(result.text, /labels: 1 pages with labels, 2 in total \(global 1, my 1\)/);
+      assert.match(result.text, /node:paragraph: 2 pages/);
+      const json = JSON.parse(await readFile(out, 'utf8'));
+      assert.equal(json.space, 'page_ids');
+      assert.equal(json.pagesScanned, 2);
+      assert.deepEqual(json.pagesFailed.map((f: { id: string }) => f.id), ['200', '999']);
+      assert.equal(json.pagesFailed[0].reason, 'labels: 403');
+      assert.equal(json.features['node:paragraph'].pages, 2, 'ADF counts are kept when labels fail');
+      assert.deepEqual(json.labels, { pagesWithLabels: 1, labelsTotal: 2, names: { howto: 1, mine: 1 }, prefixes: { global: 1, my: 1 } });
+      assert.equal(json.features['node:paragraph'].pages, 2);
+      assert.equal(json.features['card.inlineCard.host=x.atlassian.net'].examples[0].title, 'Home');
+      assert.ok(seen.some((u) => u.startsWith('/wiki/api/v2/pages/100?body-format=atlas_doc_format')));
+      assert.ok(!seen.some((u) => u.includes('/versions') || u.includes('/attachments') || u.includes('comments')));
+      assert.doesNotMatch(await readFile(out, 'utf8'), /atl-secret-token|reader@example/);
+    });
+
+    it('scans a space (current pages only), and needs exactly one of space_key and page_ids', async () => {
+      const both = await scan({ space_key: 'ENG', page_ids: ['100'] });
+      assert.equal(both.isError, true);
+      assert.match(both.text, /exactly one/);
+      const neither = await scan({});
+      assert.equal(neither.isError, true);
+      const whole = await scan({ space_key: 'ENG' });
+      assert.equal(whole.isError, false, whole.text);
+      assert.match(whole.text, /^Space ENG \(Engineering\): 2 pages scanned, 1 failed/);
+      assert.equal(JSON.parse(await readFile(out, 'utf8')).space.key, 'ENG');
+      const again = await scan({ space_key: 'ENG' });
+      assert.equal(again.isError, true);
+      assert.match(again.text, /already exists/);
+      assert.equal((await scan({ space_key: 'ENG', overwrite: true })).isError, false);
+    });
   });
 });
