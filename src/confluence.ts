@@ -28,6 +28,8 @@ export interface CfSpace {
   id: string;
   key: string;
   name: string;
+  /** Id of the space's homepage page; empty when Confluence does not report one. */
+  homepageId: string;
 }
 
 export interface CfVersionRef {
@@ -287,7 +289,7 @@ export class ConfluenceClient {
   async space(key: string): Promise<CfSpace> {
     const [found] = await this.list(this.url('v2', '/spaces', { keys: key, limit: 1 }));
     if (!found) throw new ToolInputError(`Confluence space "${key}" was not found, or this account cannot see it. Check the key (it is case sensitive).`);
-    return { id: text(found.id), key: text(found.key), name: text(found.name) };
+    return { id: text(found.id), key: text(found.key), name: text(found.name), homepageId: text(found.homepageId) };
   }
 
   async spacePages(spaceId: string, status: 'current' | 'archived' | 'trashed' = 'current'): Promise<CfNode[]> {

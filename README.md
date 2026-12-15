@@ -159,8 +159,18 @@ mention): `import_confluence_page` checks it **before writing anything** and lis
 2. `import_find_users` / `import_ensure_user`: map the people into `mapping.people` (`deactivated: true` for people who left).
 3. `import_create_space`, then `import_add_member`.
 4. `confluence_preview { page_id, version?, mapping_path }` on a few pages to check the conversion and its warnings.
-5. `import_confluence_page { content_id, content_type: "page" | "folder", space_key, mapping_path }` per item, **in the order of the inventory** (a parent must be imported before its children). Each call imports all versions, files (downloaded and uploaded by their uploaders, on their dates) and comments (footer and inline, replies included; an inline comment starts with a quote of the text it was about). A folder becomes a page with an empty body. It is idempotent: running it again appends only the versions the page does not have yet, and files and comments are matched by their Confluence id. A version whose body passes 200 kB stops the import of that page before anything is written.
+5. `import_confluence_page { content_id, content_type: "page" | "folder", space_key, mapping_path, title?, root_parent_id? }` per item, **in the order of the inventory** (a parent must be imported before its children). Each call imports all versions, files (downloaded and uploaded by their uploaders, on their dates) and comments (footer and inline, replies included; an inline comment starts with a quote of the text it was about). A folder becomes a page with an empty body. It is idempotent: running it again appends only the versions the page does not have yet, and files and comments are matched by their Confluence id. A version whose body passes 200 kB stops the import of that page before anything is written.
 6. `import_check_page` lists files a page references that are not ready.
+
+### Everything in one Legacy space
+
+To keep many Confluence spaces in one read-only archive, put them all in one Sophia space. Each Confluence space becomes a root page of it.
+
+1. Create the space once: `import_create_space { source_id: "LEGACY", key: "LEGACY", name: "Legacy" }`.
+2. In the mapping file, map every Confluence space key to `LEGACY` under `spaces`. Then links between spaces resolve.
+3. `confluence_inventory` gives the `homepageId` and the name of each space. For each Confluence space, import the homepage first with `title` set to the space name and no `root_parent_id`. The title is applied to every version, so the history shows no rename.
+4. Then import every other page and folder of that space, in inventory order, with `root_parent_id` set to the homepage's Confluence id. It is used only for items with no Confluence parent. Items that have one keep it. If the homepage is not imported yet, it says so and writes nothing.
+5. Add people with `import_add_member` as `viewer`.
 
 Ids are deterministic (UUIDv5 of `confluence_page:<id>`, `confluence_attachment:<id>`; folders use `confluence_page` with the folder id), so links and
 files inside bodies resolve before their targets exist. The lower-level tools (`import_page`, `import_page_versions`,

@@ -131,6 +131,14 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     },
   ];
 
+  /** Small extra pages: 3xx are top-level, 4xx hang under folder 900. */
+  const extraVersions: Record<string, { number: number; title: string; createdAt: string }[]> = {
+    '300': [{ number: 1, title: 'Overview', createdAt: '2021-01-01T10:00:00.000Z' }, { number: 2, title: 'Home', createdAt: '2021-02-01T10:00:00.000Z' }],
+    '301': [{ number: 1, title: 'Top level', createdAt: '2021-01-01T10:00:00.000Z' }],
+    '302': [{ number: 1, title: 'Another top level', createdAt: '2021-01-01T10:00:00.000Z' }],
+    '400': [{ number: 1, title: 'Child', createdAt: '2021-01-01T10:00:00.000Z' }],
+  };
+
   const answer = (status: number, body?: unknown, headers: Record<string, string> = {}) => ({ status, body, headers });
   const list = (results: unknown[]) => answer(200, { results, _links: { base: 'https://x.atlassian.net/wiki' } });
 
@@ -141,8 +149,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     if (path === '/wiki/rest/api/content/100/child/attachment/att1/download') {
       return req.headers.authorization === BASIC ? { status: 200, body: PNG, headers: { 'Content-Type': 'image/png' }, raw: true } : answer(401);
     }
-    if (path === '/wiki/api/v2/spaces') return list([{ id: '10', key: 'ENG', name: 'Engineering' }]);
-    if (path === '/wiki/api/v2/spaces/10') return answer(200, { id: '10', key: 'ENG', name: 'Engineering' });
+    if (path === '/wiki/api/v2/spaces') return list([{ id: '10', key: 'ENG', name: 'Engineering', homepageId: '100' }]);
+    if (path === '/wiki/api/v2/spaces/10') return answer(200, { id: '10', key: 'ENG', name: 'Engineering', homepageId: '100' });
     if (path === '/wiki/api/v2/spaces/10/pages') {
       const status = url.searchParams.get('status');
       if (status !== 'current') return list(status === 'archived' ? [{ id: '5' }, { id: '6' }] : []);
@@ -177,6 +185,16 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     if (/^\/wiki\/api\/v2\/(footer|inline)-comments\/[^/]+\/children$/.test(path)) return list([]);
     if (path === '/wiki/api/v2/pages/200') {
       return answer(200, { id: '200', title: 'Huge', spaceId: '10', parentId: null, parentType: null, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z', version: { number: 1 }, ...wrap(doc(p(t('x'.repeat(250_000))))) });
+    }
+    const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
+    if (extra) {
+      const id = extra[1];
+      const parent = id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
+      const own = extraVersions[id].filter((v) => !version || v.number === Number(version));
+      const last = own[own.length - 1];
+      if (extra[2] === '/versions') return list(extraVersions[id].map((v) => ({ number: v.number, authorId: 'acc1', createdAt: v.createdAt })));
+      if (extra[2]) return list([]);
+      return answer(200, { id, title: last.title, spaceId: '10', ...parent, authorId: 'acc1', createdAt: '2021-01-01T10:00:00.000Z', version: { number: last.number }, ...wrap(doc(p(t(last.title)))) });
     }
     if (path === '/wiki/api/v2/pages/200/versions') return list([{ number: 1, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z' }]);
     if (/^\/wiki\/api\/v2\/pages\/200\/(attachments|footer-comments|inline-comments)$/.test(path)) return list([]);
@@ -250,7 +268,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const out = join(folder, 'deep', 'dir', 'inventory.json');
     const result = await call('confluence_inventory', { space_key: 'ENG', out_path: out });
     assert.equal(result.isError, false, result.text);
-    assert.match(result.text, /Space ENG \(Engineering\): 2 pages, 1 folders · archived 2, trashed 0/);
+    assert.match(result.text, /Space ENG \(Engineering\), homepage 100: 2 pages, 1 folders · archived 2, trashed 0/);
     assert.match(result.text, /5 versions/);
     assert.match(result.text, /1 files/);
     assert.match(result.text, /3 comments \(2 footer, 1 inline\)/);
@@ -371,6 +389,75 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     assert.equal(result.isError, true);
     assert.match(result.text, /Version 1 of "Huge" converts to 250 kB, over Sophia's 200 kB page limit/);
     assert.equal(sophiaApi.writes().length, 0);
+  });
+
+
+  it('title replaces the title of every version, and of the ones appended on a re-run', async () => {
+    const result = await call('import_confluence_page', importArgs({ content_id: '300', title: '  Engineering  ' }));
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /^Imported page "Engineering" \(Confluence 300\)/);
+    const [created] = sophiaApi.writes();
+    assert.equal(created.body?.parentPageId, undefined, 'no root_parent_id: stays at the root');
+    assert.deepEqual((created.body?.versions as { title: string }[]).map((v) => v.title), ['Engineering', 'Engineering']);
+
+    extraVersions['300'].push({ number: 3, title: 'Home 3', createdAt: '2021-03-01T10:00:00.000Z' });
+    sophiaApi.calls = [];
+    const again = await call('import_confluence_page', importArgs({ content_id: '300', title: 'Engineering' }));
+    assert.equal(again.isError, false, again.text);
+    const appended = sophiaApi.writes().filter((c) => c.path.endsWith('/versions'));
+    assert.deepEqual((appended[0].body?.versions as { title: string }[]).map((v) => v.title), ['Engineering']);
+  });
+
+  it('title also names a folder', async () => {
+    sophiaApi.map.delete('confluence_page:900');
+    const result = await call('import_confluence_page', importArgs({ content_id: '900', content_type: 'folder', title: 'Docs space' }));
+    assert.equal(result.isError, false, result.text);
+    assert.equal((sophiaApi.writes()[0].body?.versions as { title: string }[])[0].title, 'Docs space');
+  });
+
+  it('root_parent_id as a Sophia uuid is the parent of a top-level page', async () => {
+    const uuid = importId('confluence_page', '300');
+    const result = await call('import_confluence_page', importArgs({ content_id: '301', root_parent_id: uuid }));
+    assert.equal(result.isError, false, result.text);
+    assert.equal(sophiaApi.writes()[0].body?.parentPageId, uuid);
+    assert.equal((sophiaApi.writes()[0].body?.versions as { title: string }[])[0].title, 'Top level', 'title kept without the title input');
+  });
+
+  it('root_parent_id as the Confluence id of an imported page is resolved', async () => {
+    const result = await call('import_confluence_page', importArgs({ content_id: '302', root_parent_id: '300' }));
+    assert.equal(result.isError, false, result.text);
+    assert.equal(sophiaApi.writes()[0].body?.parentPageId, importId('confluence_page', '300'));
+  });
+
+  it('root_parent_id is ignored when the page has a Confluence parent', async () => {
+    const result = await call('import_confluence_page', importArgs({ content_id: '400', root_parent_id: importId('confluence_page', '300') }));
+    assert.equal(result.isError, false, result.text);
+    assert.equal(sophiaApi.writes()[0].body?.parentPageId, importId('confluence_page', '900'));
+  });
+
+  it('root_parent_id that is a Confluence id not imported yet is refused and nothing is written', async () => {
+    sophiaApi.map.delete('confluence_page:302');
+    sophiaApi.calls = [];
+    const result = await call('import_confluence_page', importArgs({ content_id: '302', root_parent_id: '999' }));
+    assert.equal(result.isError, true);
+    assert.match(result.text, /root_parent_id 999.*not imported yet.*Nothing was written/);
+    assert.equal(sophiaApi.writes().length, 0);
+  });
+
+  it('rejects a root_parent_id that is neither a uuid nor digits, and an empty title', async () => {
+    for (const bad of [{ root_parent_id: 'abc' }, { title: '   ' }]) {
+      const result = await call('import_confluence_page', importArgs(bad));
+      assert.equal(result.isError, true);
+    }
+  });
+
+  it('inventory writes the homepageId and the space name', async () => {
+    const out = join(folder, 'home', 'inventory.json');
+    const result = await call('confluence_inventory', { space_key: 'ENG', out_path: out, scan_mentions: false });
+    assert.equal(result.isError, false, result.text);
+    const file = JSON.parse(await readFile(out, 'utf8'));
+    assert.equal(file.space.homepageId, '100');
+    assert.equal(file.space.name, 'Engineering');
   });
 
   it('fails fast and clearly without Atlassian settings, and on a bad mapping file', async () => {

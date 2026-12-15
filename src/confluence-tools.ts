@@ -129,6 +129,12 @@ function countKinds(warnings: Iterable<string>): string[] {
   return [...counts].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${kind} ×${count}`);
 }
 
+/** A Sophia page uuid or a Confluence content id (digits). */
+const rootParentSchema = z
+  .string()
+  .trim()
+  .refine((value) => /^\d+$/.test(value) || z.uuid().safeParse(value).success, 'Expected a Sophia page uuid or a Confluence content id (digits).');
+
 // ------------------------------------------------------------------- tools ----
 
 export function registerConfluenceTools(server: McpServer, sophia: Sophia, config: ToolConfig): void {
@@ -138,7 +144,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Inventory a Confluence space',
       description:
         NEEDS_CONFLUENCE +
-        'Lists every current page and folder of a space in import order (parents before children) with author, dates, number of versions, attachments (count and bytes) and comments, the archived/trashed counts, and every person seen (authors of pages, versions, files and comments, and mentions) with display name, email when the profile shows it, and how many times they appear. Writes it all as JSON to out_path and answers only a short summary, so you can plan the migration (people mapping, order) without reading the data. It reads every version body to find mentions, so a big space takes a while (scan_mentions=false skips that). Writes nothing to Confluence or Sophia.',
+        'Lists every current page and folder of a space in import order (parents before children) with author, dates, number of versions, attachments (count and bytes) and comments, the archived/trashed counts, and every person seen (authors of pages, versions, files and comments, and mentions) with display name, email when the profile shows it, and how many times they appear. It also reports the space name and its homepageId (the page to import first when everything goes into one Sophia space). Writes it all as JSON to out_path and answers only a short summary, so you can plan the migration (people mapping, order) without reading the data. It reads every version body to find mentions, so a big space takes a while (scan_mentions=false skips that). Writes nothing to Confluence or Sophia.',
       inputSchema: {
         space_key: z.string().trim().min(1).max(255).describe('Confluence space key, e.g. ENG (case sensitive).'),
         out_path: z.string().trim().min(1).max(1024).describe('Where to write the JSON file (absolute path; folders are created).'),
@@ -218,7 +224,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
           'utf8',
         );
         return [
-          `Space ${space.key} (${space.name}): ${totals.pages} pages, ${totals.folders} folders · archived ${archived ?? '?'}, trashed ${trashed ?? '?'}`,
+          `Space ${space.key} (${space.name}), homepage ${space.homepageId || 'unknown'}: ${totals.pages} pages, ${totals.folders} folders · archived ${archived ?? '?'}, trashed ${trashed ?? '?'}`,
           `${totals.versions} versions · ${totals.attachments} files (${megabytes(totals.attachmentBytes)}) · ${totals.footerComments + totals.inlineComments} comments (${totals.footerComments} footer, ${totals.inlineComments} inline)`,
           `${peopleRows.length} people (${peopleRows.filter((p) => p.email).length} with a visible email)${input.scan_mentions ? '' : '; mentions NOT scanned'}`,
           `Written to ${path}`,
@@ -266,12 +272,14 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Idempotent: running it again only appends versions the page does not have yet; files and comments are matched by their Confluence id. Answers a short summary with warning counts.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Idempotent: running it again only appends versions the page does not have yet; files and comments are matched by their Confluence id. Answers a short summary with warning counts. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
         space_key: spaceKeySchema.describe('SOPHIA space key to import into (not the Confluence key).'),
         mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file: {"people": {accountId: sophiaUserUuid}, "spaces": {CONFLUENCE_KEY: SOPHIA_KEY}, "jiraKeys": {JIRA_KEY: KANBIO_KEY}}.'),
+        title: z.string().trim().min(1).max(200).optional().describe('Optional. Replaces the title of EVERY version it sends (pages and folders), so the history shows no title change, e.g. to name a space homepage after its space. On a re-run it applies to the appended versions too. Omit it to keep the Confluence titles.'),
+        root_parent_id: rootParentSchema.optional().describe('Optional. Parent used ONLY when the Confluence page/folder has no page/folder parent (otherwise ignored): a Sophia page uuid, or the Confluence content id (digits) of a page already imported. A Confluence id that is not imported yet is refused and nothing is written. Without it a top-level item goes to the root of the space.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -335,6 +343,8 @@ interface ImportInput {
   content_type: 'page' | 'folder';
   space_key: string;
   mapping_path: string;
+  title?: string;
+  root_parent_id?: string;
 }
 
 async function importContent(sophia: Sophia, config: ToolConfig, input: ImportInput): Promise<string> {
@@ -344,7 +354,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
 
   // 1. What Confluence has.
   const info = isFolder ? await client.folder(input.content_id) : await client.page(input.content_id);
-  const title = info.title || `Untitled ${input.content_id}`;
+  const title = input.title ?? (info.title || `Untitled ${input.content_id}`);
   const parentId = info.parentId && (info.parentType === 'page' || info.parentType === 'folder') ? info.parentId : null;
 
   // 2. The parent has to be there already (no writes yet).
@@ -357,6 +367,8 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
       );
     }
     parentSophiaId = row.entityId;
+  } else if (input.root_parent_id) {
+    parentSophiaId = await resolveRootParent(sophia, input.root_parent_id, title);
   }
 
   let confluenceSpace: string | undefined;
@@ -419,7 +431,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
       const authorId = version.authorId ?? info.authorId;
       if (!authorId || !version.createdAt) throw new ToolInputError(`Version ${version.number} of "${title}" has no author or date in Confluence.`);
       return {
-        title: data.bodies[index].title || title,
+        title: input.title ?? (data.bodies[index].title || title),
         body: converted.markdown,
         authorUserId: mapping.people[authorId],
         authoredAt: version.createdAt,
@@ -532,6 +544,18 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
 }
 
 /** Appends versions to an existing page, in requests small enough for the API. Returns how many went in. */
+/** The parent for an item with no Confluence parent: a Sophia uuid as it is, or the Sophia id of an imported Confluence page. */
+async function resolveRootParent(sophia: Sophia, rootParentId: string, title: string): Promise<string> {
+  if (!/^\d+$/.test(rootParentId)) return rootParentId;
+  const [row] = await sophia.importMap('confluence_page', [rootParentId]);
+  if (!row) {
+    throw new ToolInputError(
+      `root_parent_id ${rootParentId} (the parent for "${title}") is a Confluence id that is not imported yet. Import that page first with import_confluence_page, then this one. Nothing was written.`,
+    );
+  }
+  return row.entityId;
+}
+
 async function appendVersions(sophia: Sophia, pageId: string, versions: ImportVersion[], title: string): Promise<number> {
   let sent = 0;
   try {
