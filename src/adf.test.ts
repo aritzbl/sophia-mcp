@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { adfAccountIds, adfToMarkdown, warningKind } from './adf.js';
+import { adfAccountIds, adfCardPageIds, adfToMarkdown, warningKind } from './adf.js';
 import type { AdfContext } from './adf.js';
 import { importId } from './ids.js';
 
@@ -69,6 +69,37 @@ describe('ADF inline', () => {
     assert.equal(text([p(t('sitio', link('https://x.com/a b(1)')))]), '[sitio](https://x.com/a%20b%281%29)');
     assert.equal(text([p(t('m', link('mailto:a@b.test')))]), '[m](mailto:a@b.test)');
     assert.equal(text([p(t('a', link('#top')), t(' '), t('b', link('/sophia/x')))]), '[a](#top) [b](/sophia/x)');
+  });
+
+  it('emoji: id code points, \\uXXXX escapes, Atlassian ids, then shortName', () => {
+    const emoji = (attrs: Record<string, unknown>) => text([p({ type: 'emoji', attrs })]);
+    // real case: text arrives as the literal 12-character string \uD83D\uDCD8
+    assert.equal(emoji({ shortName: ':closed_book:', id: '1f4d8', text: '\\uD83D\\uDCD8' }), '📘');
+    assert.equal(emoji({ text: '\\uD83D\\uDCD8' }), '📘');
+    assert.equal(emoji({ shortName: ':speech_balloon:', text: 'Ὂc' }), 'Ὂc', 'garbled text with no id stays as it came');
+    // real case: the text came garbled, the id has the code point
+    assert.equal(emoji({ shortName: ':speech_balloon:', id: '1f4ac', text: 'Ὂc' }), '💬');
+    assert.equal(emoji({ id: '1f468-200d-1f4bb' }), '👨‍💻');
+    assert.equal(emoji({ id: 'atlassian-check_mark', shortName: ':check_mark:', text: ':check_mark:' }), '✅');
+    assert.equal(emoji({ id: 'atlassian-cross_mark', shortName: ':cross_mark:' }), '❌');
+    assert.equal(emoji({ id: 'atlassian-warning', shortName: ':warning:' }), '⚠️');
+    assert.equal(emoji({ id: 'atlassian-info', shortName: ':info:' }), 'ℹ️');
+    assert.equal(emoji({ id: 'atlassian-light_bulb_on' }), '💡');
+    assert.equal(emoji({ id: 'b4c1d2e3-custom', shortName: ':my_logo:' }), ':my_logo:');
+    assert.ok(!md([p({ type: 'emoji', attrs: { id: '1f4d8', text: '\\uD83D\\uDCD8' } })]).markdown.includes('\\'));
+  });
+
+  it('a link card uses the fetched page title, then the slug, then the page id', () => {
+    const card = (url: string) => ({ type: 'inlineCard', attrs: { url } });
+    const pageTitles = new Map([['100', 'Runbook de guardia']]);
+    const id = importId('confluence_page', '100');
+    assert.equal(text([p(card('https://x.atlassian.net/wiki/pages/viewpage.action?pageId=100'))], { pageTitles }), `[Runbook de guardia](/sophia/spaces/ENGX/pages/${id})`);
+    assert.equal(text([p(card('https://x.atlassian.net/wiki/spaces/ENG/pages/100/Slug+title'))], { pageTitles }), `[Runbook de guardia](/sophia/spaces/ENGX/pages/${id})`);
+    assert.equal(text([p(card('https://x.atlassian.net/wiki/spaces/ENG/pages/100/Slug+title'))]), `[Slug title](/sophia/spaces/ENGX/pages/${id})`);
+    assert.equal(text([p(card('https://x.atlassian.net/wiki/pages/viewpage.action?pageId=100'))]), `[page ${id.slice(0, 8)}](/sophia/spaces/ENGX/pages/${id})`);
+    assert.equal(text([p(card('https://x.atlassian.net/wiki/spaces/ENG/pages/100/x'))], { pageTitles: new Map([['100', 'A [b] *c*']]) }), `[A \\[b\\] \\*c\\*](/sophia/spaces/ENGX/pages/${id})`);
+    const ids = adfCardPageIds(doc(p(card('https://x.atlassian.net/wiki/spaces/ENG/pages/100/x'), card('https://x.atlassian.net/wiki/pages/viewpage.action?pageId=7'), card('https://other.test/wiki/spaces/ENG/pages/9/x'), card('https://x.atlassian.net/browse/MC-1'))), ['https://x.atlassian.net']);
+    assert.deepEqual([...ids].sort(), ['100', '7']);
   });
 
   it('emoji, date, status', () => {

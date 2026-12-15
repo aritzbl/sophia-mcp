@@ -253,6 +253,7 @@ class FakeApi implements SophiaApi {
     if (path === '/import/spaces/ENG/pages') return answer({ page: { id: body.id, version: (body.versions as unknown[]).length }, created: true });
     if (path.endsWith('/versions') && path.startsWith('/import/pages/')) return answer({ page: { id: path.split('/')[3], version: 7 } });
     if (path === `/import/pages/${P1}/comments`) return answer({ comment: { id: 'ic1' }, created: true });
+    if (path === `/import/pages/${P1}/purge`) return answer({ pages: 3, versions: 11, comments: 2, attachments: 4 });
     throw new Error(`Unexpected POST ${path}`);
   }
 
@@ -313,7 +314,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.deepEqual(names, [
       'add_comment', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
       'import_check_page', 'import_comment', 'import_create_space', 'import_ensure_user', 'import_find_users',
-      'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'list_attachments', 'list_comments',
+      'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'import_purge_page', 'list_attachments', 'list_comments',
       'list_spaces', 'recent_pages', 'search_pages', 'update_page', 'upload_attachment', 'whoami',
     ]);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 40, tool.name);
@@ -536,6 +537,34 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.equal(lookup.text, `100 → ${P1}\nNot imported: 101`);
     const check = await call('import_check_page', { page_id: P1 });
     assert.match(check.text, new RegExp(`1 referenced file\\(s\\) not ready.*\\n${F1}`));
+  });
+
+  it('import_purge_page purges by Sophia id or by Confluence id and explains a refusal', async () => {
+    const byId = await call('import_purge_page', { page_id: P1 });
+    assert.equal(byId.isError, false, byId.text);
+    assert.deepEqual(api.writes().at(-1), { method: 'POST', path: `/import/pages/${P1}/purge`, body: {} });
+    assert.match(byId.text, /3 page\(s\), 11 version\(s\), 2 comment\(s\), 4 file\(s\)/);
+    api.calls = [];
+    const byContent = await call('import_purge_page', { content_id: '100' });
+    assert.equal(api.calls[0].path, '/import/map');
+    assert.equal(api.writes()[0].path, `/import/pages/${P1}/purge`);
+    assert.match(byContent.text, /3 page/);
+    api.calls = [];
+    const unknown = await call('import_purge_page', { content_id: '999' });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.text, /not imported.*Nothing was deleted/);
+    assert.equal(api.writes().length, 0);
+    const neither = await call('import_purge_page', {});
+    assert.equal(neither.isError, true);
+    assert.match(neither.text, /exactly one of page_id/);
+    api.failWith = new SophiaApiError(409, 'A comment was made in Sophia', 'IMPORT_PAGE_NOT_PURGEABLE', {}, { pageId: P2, reason: 'comment_not_imported' });
+    const blocked = await call('import_purge_page', { page_id: P1 });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /cannot be purged and nothing was deleted/);
+    assert.match(blocked.text, new RegExp(`pageId: ${P2}; reason: comment_not_imported`));
+    const description = (await client.listTools()).tools.find((t) => t.name === 'import_purge_page')?.description ?? '';
+    assert.match(description, /WHOLE SUBTREE/);
+    assert.match(description, /parent must be imported again BEFORE its children/);
   });
 
   it('turns API failures into sentences, never leaking the token', async () => {

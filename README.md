@@ -93,11 +93,12 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `import_comment` | A comment with its author and dates | `import:write` |
 | `import_lookup` | Confluence id → Sophia id | `import:write` |
 | `import_check_page` | Referenced files that are not ready | `import:write` |
+| `import_purge_page` | Deletes an imported page and its whole subtree (only content that came from the import), to import it again after a converter fix | `import:write` |
 | `confluence_inventory` | Reads a Confluence space (read only): pages and folders in import order, versions, files, comments, people; writes a JSON file, answers a summary | none (Confluence credentials) |
 | `confluence_preview` | One Confluence page (or version) as Sophia Markdown, with warnings | none (Confluence credentials) |
 | `import_confluence_page` | Reads one Confluence page or folder and imports it with all its versions, files and comments | `import:write` |
 
-Read tools are marked `readOnlyHint`; write tools `destructiveHint: false`. No tool deletes anything.
+Read tools are marked `readOnlyHint`; write tools `destructiveHint: false`. Only `import_purge_page` deletes, and only imported content (it is marked `destructiveHint: true`).
 Answers are short, one line per item, and cut at 20,000 characters (a page body is read in slices of
 `max_chars`, and the answer says when it is cut so a partial body is never saved).
 
@@ -161,6 +162,15 @@ mention): `import_confluence_page` checks it **before writing anything** and lis
 4. `confluence_preview { page_id, version?, mapping_path }` on a few pages to check the conversion and its warnings.
 5. `import_confluence_page { content_id, content_type: "page" | "folder", space_key, mapping_path, title?, root_parent_id? }` per item, **in the order of the inventory** (a parent must be imported before its children). Each call imports all versions, files (downloaded and uploaded by their uploaders, on their dates) and comments (footer and inline, replies included; an inline comment starts with a quote of the text it was about). A folder becomes a page with an empty body. It is idempotent: running it again appends only the versions the page does not have yet, and files and comments are matched by their Confluence id. A version whose body passes 200 kB stops the import of that page before anything is written.
 6. `import_check_page` lists files a page references that are not ready.
+7. `import_purge_page { page_id | content_id }` deletes an imported page **and its whole subtree** so it can be imported again after a fix in the converter. It only works when everything in the subtree came from the import (every page, comment and file is in the import map and no version was made in Sophia after the import); otherwise the API answers 409 `IMPORT_PAGE_NOT_PURGEABLE`, names the first page that blocks it and deletes nothing. The children are deleted too, so import the parent again before its children. It answers the counts of what was deleted.
+
+### Title emoji, cover and space logo
+
+`import_confluence_page` (and `confluence_preview`, for the title) also reads three page properties and the space logo, and reports each in its summary (`title emoji: 📘`, `cover: set (position 50)`, `icon: set`; each can also be `none` or `failed (<why>)`). A property it cannot read or understand is a warning, never a failure of the import (only Sophia refusing the cover or icon is). They need the Sophia API routes `PUT /import/pages/:id/cover` and `/icon`.
+
+- **Title emoji**: property `emoji-title-published` (hex code points such as `1f4d8` or `1f468-200d-1f4bb`, maybe inside a JSON string). It is prefixed with a space to the title of every version sent, also when `title` overrides the title, unless the title already starts with it.
+- **Cover**: property `cover-picture-id-published`: a JSON string or object `{"id": ..., "position": n}`, a plain file id, or an http(s) URL (Confluence v2 page metadata `headerImage` is the fallback). If the id is the `fileId` of an attachment of the page, that attachment becomes the cover once the files are imported. If it is a URL, the image is downloaded and imported as one more attachment (source id `cover:<pageId>`, uploaded by the page author on the page creation date) and set as the cover. Position is 0 to 100, default 50.
+- **Space logo**: when the page is the homepage of its space (`GET /wiki/api/v2/spaces/{id}?include-icon=true`), the logo (`/download/attachments/<homepageId>/<name>`, matched by title or id among the attachments of the homepage) becomes the page icon. Default logos (`/images/...`, `default-space-logo`) and personal spaces (key starting with `~`) are skipped.
 
 ### Everything in one Legacy space
 
@@ -183,10 +193,10 @@ Handled: paragraph, headings, bullet/ordered lists, code blocks (language kept),
 (`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; custom becomes `NOTE`), expand / nestedExpand (bold title, then content),
 layouts, mentions (`@[Name](user:<uuid>)`), files (`![name](attachment:<uuid>)`; external images keep their http(s) URL; in
 comments files become `[file: name]` text), status (a code span), dates (`YYYY-MM-DD`), emoji, inline/block/embed cards, link marks, and the
-marks bold, italic, code, strike and link.
+marks bold, italic, code, strike and link. An emoji is built from `attrs.id` (hex code points), then `attrs.text` with its `\uXXXX` escapes decoded, then the Atlassian ids (`atlassian-check_mark` becomes ✅ and so on), then the shortName.
 
 Links: a page of the configured site becomes `/sophia/spaces/<KEY>/pages/<uuid>`; `/wiki/x/<tiny>` links are kept as they are
-(warning); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
+(warning); a link card to a page of the site uses the title of that Confluence page as its text (one request per page id, cached for the run; if it cannot be read the old text stays); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
 any other scheme is dropped to text (warning).
 
 Macros: `jira` becomes the mapped key; `toc`, `children`, `pagetree` and `recently-updated` are dropped; any other macro is

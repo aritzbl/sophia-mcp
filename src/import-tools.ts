@@ -409,6 +409,33 @@ export function registerImportTools(server: McpServer, sophia: Sophia, config: T
   );
 
   server.registerTool(
+    'import_purge_page',
+    {
+      title: 'Delete an imported page and its subtree (import)',
+      description:
+        NEEDS +
+        'DELETES an imported page AND ITS WHOLE SUBTREE in Sophia (its versions, comments and files, and their import map rows; the files are removed from storage). It only works when everything in the subtree came from the import: every page, comment and file is in the import map and no version was made in Sophia after the import. Otherwise it answers 409 IMPORT_PAGE_NOT_PURGEABLE, names the first page that blocks it and why, and deletes nothing. Use it to import a page again after a fix in the converter. After a purge the parent must be imported again BEFORE its children (import_confluence_page in inventory order), because the children are gone too. Give page_id (Sophia uuid) or content_id (Confluence id, resolved through the import map). Answers the counts of what was deleted. Cannot be undone.',
+      inputSchema: {
+        page_id: pageIdSchema.optional().describe('Sophia page id of the imported page to delete (with its subtree).'),
+        content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').optional().describe('Confluence page or folder id, resolved through the import map. Give this or page_id.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    (input) =>
+      run(async () => {
+        if (!input.page_id === !input.content_id) throw new ToolInputError('Give exactly one of page_id (Sophia uuid) or content_id (Confluence id).');
+        let pageId = input.page_id;
+        if (!pageId) {
+          const [row] = await sophia.importMap('confluence_page', [input.content_id as string]);
+          if (!row) throw new ToolInputError(`Confluence ${input.content_id} is not imported (not in the import map), so there is nothing to purge. Nothing was deleted.`);
+          pageId = row.entityId;
+        }
+        const counts = await sophia.importPurge(pageId);
+        return `Purged page ${pageId} and its subtree: ${counts.pages} page(s), ${counts.versions} version(s), ${counts.comments} comment(s), ${counts.attachments} file(s). Import its parent again before its children.`;
+      }),
+  );
+
+  server.registerTool(
     'import_check_page',
     {
       title: 'Check the files of an imported page (import)',

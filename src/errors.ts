@@ -118,6 +118,14 @@ export function describeError(error: unknown): string {
       return 'Permission denied (403): the import:write scope is only for global admins. The token owner is not one.';
     case 'API_TOKEN_NOT_FOUND':
       return 'Not found (404): that API token does not exist or is not one of the user.';
+    case 'IMPORT_PAGE_NOT_PURGEABLE': {
+      const why = Object.entries(error.details)
+        .map(([name, value]) => `${name}: ${typeof value === 'object' ? JSON.stringify(value) : String(value)}`)
+        .join('; ');
+      return `Conflict (409): this page cannot be purged and nothing was deleted: ${message}${why ? ` (${why})` : ''}. Only pages whose whole subtree came from the import (no version, comment or file made in Sophia) can be purged.`;
+    }
+    case 'ATTACHMENT_NOT_IMAGE':
+      return `That file is not an image Sophia can show (400): ${message}. A cover or icon must be a png, jpeg, gif, webp or svg attachment of the same page.`;
     case 'IMPORT_ID_TAKEN':
       return 'That id already belongs to something that was not imported from this source (409), so this is not a retry. Check the source_id and id you sent; import_lookup shows what the source id maps to.';
     case 'VALIDATION_FAILED':
