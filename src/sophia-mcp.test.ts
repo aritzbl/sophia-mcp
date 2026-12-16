@@ -180,6 +180,8 @@ class FakeApi implements SophiaApi {
   calls: Call[] = [];
   puts: { url: string; headers: Record<string, string>; size: number }[] = [];
   failWith: SophiaApiError | null = null;
+  /** The labels of page P1 (null: an API that predates labels answers 404). */
+  labels: string[] | null = ['howto', 'runbook'];
   pageOverride: Record<string, unknown> = {};
   spaceCount = 3;
 
@@ -205,6 +207,10 @@ class FakeApi implements SophiaApi {
         { id: P1, parentPageId: P2, title: 'Runbook', position: 1, updatedAt: '2026-11-01T00:00:00Z' },
         { id: F1, parentPageId: P2, title: 'Intro', position: 0, updatedAt: '2026-11-01T00:00:00Z' },
       ]);
+    if (path === `/pages/${P1}/labels`) {
+      if (this.labels === null) throw new SophiaApiError(404, 'not found');
+      return answer(this.labels.map((name) => ({ name })));
+    }
     if (path === `/pages/${P1}`) return answer(page(this.pageOverride));
     if (path === `/pages/${P1}/versions`)
       return answer([
@@ -259,6 +265,10 @@ class FakeApi implements SophiaApi {
 
   async put(path: string, body: Record<string, unknown>): Promise<never> {
     this.record('PUT', path, { body });
+    if (path === `/pages/${P1}/labels`) {
+      this.labels = body.labels as string[];
+      return { labels: this.labels } as never;
+    }
     if (path === `/pages/${P1}`) return page({ version: Number(body.version) + 1, title: body.title, body: body.body }) as never;
     if (path.startsWith('/import/spaces/ENG/members/')) return { created: true } as never;
     throw new Error(`Unexpected PUT ${path}`);
@@ -302,6 +312,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
     api.calls = [];
     api.puts = [];
     api.failWith = null;
+    api.labels = ['howto', 'runbook'];
     api.pageOverride = {};
     api.spaceCount = 3;
   });
@@ -315,7 +326,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
       'add_comment', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
       'import_check_page', 'import_comment', 'import_create_space', 'import_ensure_user', 'import_find_users',
       'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'import_purge_page', 'list_attachments', 'list_comments',
-      'list_spaces', 'recent_pages', 'search_pages', 'update_page', 'upload_attachment', 'whoami',
+      'list_spaces', 'recent_pages', 'search_pages', 'set_page_labels', 'update_page', 'upload_attachment', 'whoami',
     ]);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 40, tool.name);
     const text = (name: string) => tools.find((t) => t.name === name)?.description ?? '';
@@ -361,6 +372,42 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.match(old.text, /OLD VERSION 2 of 3/);
     assert.match(old.text, /v2 · 2026-11-01 10:00 · Bo · Old/);
     assert.match(old.text, /older text$/);
+  });
+
+  it('get_page lists the labels, and still works against an API that has none', async () => {
+    assert.match((await call('get_page', { page_id: P1 })).text, /^Labels: howto, runbook$/m);
+    api.labels = [];
+    assert.match((await call('get_page', { page_id: P1 })).text, /^Labels: none$/m);
+    api.labels = null;
+    const old = await call('get_page', { page_id: P1 });
+    assert.equal(old.isError, false);
+    assert.doesNotMatch(old.text, /Labels:/);
+    assert.match(old.text, /--- body ---/);
+  });
+
+  it('set_page_labels replaces the set with normalized names', async () => {
+    const result = await call('set_page_labels', { page_id: P1, labels: ['How To', 'ADR 12', 'how-to', '€€'] });
+    assert.equal(result.isError, false, result.text);
+    assert.deepEqual(api.labels, ['how-to', 'adr-12']);
+    assert.match(result.text, /Labels of .*: how-to, adr-12/);
+    assert.match(result.text, /label dropped/);
+    const cleared = await call('set_page_labels', { page_id: P1, labels: [] });
+    assert.match(cleared.text, /: none/);
+    assert.deepEqual(api.labels, []);
+    const bad = await call('set_page_labels', { page_id: P1, labels: ['€€', '***'] });
+    assert.equal(bad.isError, true);
+    assert.match(bad.text, /None of those names/);
+  });
+
+  it('the body syntax guide documents rich tables, columns and chips', async () => {
+    const { tools } = await client.listTools();
+    for (const name of ['create_page', 'update_page', 'get_page']) {
+      const text = tools.find((t) => t.name === name)?.description ?? '';
+      assert.match(text, /<table data-widths/);
+      assert.match(text, /<columns data-widths/);
+      assert.match(text, /\(date:2025-05-29\)/);
+      assert.match(text, /\(status:green\)/);
+    }
   });
 
   it('cuts a long body and says how to continue and not to save it', async () => {

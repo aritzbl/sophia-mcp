@@ -59,4 +59,10 @@ export const MARKDOWN_GUIDE =
   'Body = GitHub-flavoured Markdown (tables, task lists, fenced code). Raw HTML is NOT rendered (shown as text), so convert it. ' +
   'Sophia syntax: files `![name](attachment:<uuid>)`; mentions `@[Name](user:<uuid>)`; panels = blockquote whose first line is `> [!INFO]`, `> [!NOTE]`, `> [!SUCCESS]`, `> [!WARNING]` or `> [!ERROR]`; ' +
   'internal links `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`; Kanbio ticket keys written as plain text (e.g. PROJ-12; not inside code or links) link automatically. ' +
-  'Links may only point to http(s), mailto, /site-paths or #anchors; images only to attachment:<uuid> or http(s).';
+  'Links may only point to http(s), mailto, /site-paths or #anchors; images only to attachment:<uuid> or http(s). ' +
+  'Chips: date `[2025-05-29](date:2025-05-29)` (a real calendar date), status `[EN CURSO](status:green)` (neutral, purple, blue, red, yellow, green; label up to 50 characters, no `]`). ' +
+  'A table with a header row, one line per cell and nothing else stays a GFM table. Merged cells, a header column, cell colors, widths or block content in cells use HTML tags, each ALONE on its line: ' +
+  '`<table data-widths="160,320" data-layout="wide" data-header-row data-header-column>`, `<tr>`, `<th colspan="2" rowspan="2" data-bg="gray-light">` or `<td>`, then a blank line, the cell in Markdown, a blank line and `</th>`/`</td>`; an empty cell is `<td>` directly followed by `</td>`; ' +
+  'every row must fill the whole grid; attributes use double quotes; data-bg is {gray,blue,teal,green,yellow,orange,red,purple}-{light,medium,strong}, white or black; no table or columns inside a cell. ' +
+  'Columns: `<columns data-widths="33,67">` (optional percentages summing to 100), 2 or 3 blocks `<column>`, blank line, content, blank line, `</column>`; no columns inside columns (tables are fine). ' +
+  'A block that breaks these rules shows as plain text, never an error.';

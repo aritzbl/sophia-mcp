@@ -25,6 +25,7 @@ import {
   when,
 } from './format.js';
 import { registerImportTools } from './import-tools.js';
+import { normalizeLabels } from './labels.js';
 import { pagePath, Sophia, ToolInputError } from './sophia.js';
 import type { Page } from './sophia.js';
 
@@ -114,7 +115,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Get a page',
       description:
-        'Read a page: title, version, URL, breadcrumbs and the body as Sophia Markdown (exact text, to edit and send back with update_page). Long bodies are cut at max_chars: continue with offset, and never save a cut body. With version, reads that older version; with history, lists all versions. ' +
+        'Read a page: title, version, URL, breadcrumbs, labels and the body as Sophia Markdown (exact text, to edit and send back with update_page). Long bodies are cut at max_chars: continue with offset, and never save a cut body. With version, reads that older version; with history, lists all versions. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         page_id: pageIdSchema,
@@ -133,10 +134,12 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     },
     (input) =>
       runRaw(async () => {
-        const [page, old, versions] = await Promise.all([
+        const [page, old, versions, labels] = await Promise.all([
           sophia.page(input.page_id),
           input.version ? sophia.version(input.page_id, input.version) : Promise.resolve(null),
           input.history ? sophia.versions(input.page_id) : Promise.resolve(null),
+          // An API that predates labels (or refuses them) must not break reading the page.
+          sophia.pageLabels(input.page_id).catch(() => null),
         ]);
         const body = old ? old.body : page.body;
         const end = Math.min(body.length, input.offset + input.max_chars);
@@ -151,6 +154,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
           `Link inside bodies: ${pagePath(page.space.key, page.id)}`,
           `Path: ${[...page.breadcrumbs.map((b) => b.title), page.title].join(' > ')}`,
         ];
+        if (labels) lines.push(`Labels: ${labels.length > 0 ? labels.join(', ') : 'none'}`);
         if (versions) lines.push('', `History (${versions.length}):`, ...versions.map(versionLine));
         lines.push('');
         if (body.length === 0) {
@@ -260,6 +264,29 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
         }
         const page = await sophia.savePage(input.page_id, { title, body, version: input.version });
         return `Saved ${pageSummary(sophia, page)}`;
+      }),
+  );
+
+  server.registerTool(
+    'set_page_labels',
+    {
+      title: 'Set the labels of a page',
+      description:
+        'Replace ALL the labels of a page (needs editor role): send the complete list you want, so read the current ones with get_page first and keep those that should stay. Labels are not versioned. Names are lowercased and anything but a-z, 0-9, dot, underscore and hyphen becomes "-"; at most 50 per page, up to 100 characters each. An empty list removes them all.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        labels: z.array(z.string().trim().min(1).max(200)).max(200).describe('The complete list of labels the page should have.'),
+      },
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    (input) =>
+      run(async () => {
+        const { labels, warnings } = normalizeLabels(input.labels);
+        if (input.labels.length > 0 && labels.length === 0) {
+          throw new ToolInputError('None of those names can be a label (use letters, digits, dots, underscores or hyphens).');
+        }
+        const saved = await sophia.setPageLabels(input.page_id, labels);
+        return [`Labels of ${input.page_id}: ${saved.length > 0 ? saved.join(', ') : 'none'}`, ...warnings].join('\n');
       }),
   );
 
