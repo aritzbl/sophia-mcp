@@ -77,11 +77,12 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `whoami` | The person the token acts as | any |
 | `list_spaces` | Spaces you can see, your role, members | `pages:read` |
 | `get_page_tree` | The page tree of a space (or a subtree) | `pages:read` |
-| `get_page` | Markdown body, version, URL; an older version; history; long bodies in slices | `pages:read` |
+| `get_page` | Markdown body, labels, version, URL; an older version; history; long bodies in slices | `pages:read` |
 | `search_pages` | Search titles and text | `pages:read` |
 | `recent_pages` | Pages updated last | `pages:read` |
 | `create_page` | New page at the root or under a parent | `pages:write` |
 | `update_page` | New version; needs the version you read, a 409 explains how to re-read and merge | `pages:write` |
+| `set_page_labels` | Replace the labels of a page (names are normalized: lowercase, `a-z 0-9 . _ -`, up to 50) | `pages:write` |
 | `list_comments` / `add_comment` | Threads; comment or reply | `pages:read` / `comments:write` |
 | `list_attachments` | Files of a page, with the token to show each | `pages:read` |
 | `upload_attachment` | Local file onto a page; returns `![name](attachment:<uuid>)` | `attachments:write` |
@@ -114,6 +115,51 @@ Bodies are GitHub-flavoured Markdown. Raw HTML is not rendered. The extras:
 - Internal links: `[Title](/sophia/spaces/<KEY>/pages/<pageId>)`.
 - Ticket keys such as `PROJ-12`, written as plain text (not in code or links), link to Kanbio automatically.
 - Links may point to `http(s)`, `mailto`, `/site-paths` and `#anchors`; images to `attachment:` or `http(s)`.
+- Date chip: `[2025-05-29](date:2025-05-29)` (a real calendar date). Status chip: `[EN CURSO](status:green)`, with `neutral`, `purple`, `blue`, `red`, `yellow` or `green` and a label of 1 to 50 characters without `]`.
+- Rich tables and columns, the only HTML Sophia reads. Every tag sits alone on its line, cell content is Markdown between blank lines, and attributes use double quotes. Anything that does not match exactly is shown as text, never rejected.
+  A table with a header row, one line per cell and no merged cells, colors or widths stays a normal GFM table. The rest:
+
+  ```
+  <table data-widths="160,320" data-layout="wide" data-header-row data-header-column>
+  <tr>
+  <th colspan="2" data-bg="gray-light">
+
+  **Fecha**
+
+  </th>
+  </tr>
+  <tr>
+  <td>
+
+  - one
+  - two
+
+  </td>
+  <td>
+  </td>
+  </tr>
+  </table>
+  ```
+
+  `data-widths` are px (40 to 2000, one per column), `data-layout` is `default`, `wide` or `full`, `colspan` and `rowspan` go from 1 to 100, every row must fill the whole grid, and a cell cannot hold another rich table or columns. `data-bg` is `{gray,blue,teal,green,yellow,orange,red,purple}-{light,medium,strong}`, `white` or `black`.
+
+  ```
+  <columns data-widths="33,67">
+  <column>
+
+  ### Left
+
+  </column>
+  <column>
+
+  Right
+
+  </column>
+  </columns>
+  ```
+
+  Two or three columns; `data-widths` are optional integer percentages that add up to 100 (plus or minus 1). Tables can go inside a column, columns cannot.
+- Labels are not part of the body: `get_page` lists them and `set_page_labels` replaces them.
 
 ## Migrating Confluence
 
@@ -178,7 +224,7 @@ mention): `import_confluence_page` checks it **before writing anything** and lis
 
 ### Title emoji, cover and space logo
 
-`import_confluence_page` (and `confluence_preview`, for the title) also reads three page properties and the space logo, and reports each in its summary (`title emoji: 📘`, `cover: set (position 50)`, `icon: set`; each can also be `none` or `failed (<why>)`). A property it cannot read or understand is a warning, never a failure of the import (only Sophia refusing the cover or icon is). They need the Sophia API routes `PUT /import/pages/:id/cover` and `/icon`.
+`import_confluence_page` (and `confluence_preview`, for the title) also reads three page properties and the space logo, and reports each in its summary (`title emoji: 📘`, `cover: set (position 50)`, `icon: set`; each can also be `none` or `failed (<why>)`). A property it cannot read or understand is a warning, never a failure of the import (only Sophia refusing the cover or icon is). They need the Sophia API routes `PUT /import/pages/:id/cover` and `/icon` (and `/labels` for the labels).
 
 - **Title emoji**: property `emoji-title-published` (hex code points such as `1f4d8` or `1f468-200d-1f4bb`, maybe inside a JSON string). It is prefixed with a space to the title of every version sent, also when `title` overrides the title, unless the title already starts with it.
 - **Cover**: property `cover-picture-id-published`: a JSON string or object `{"id": ..., "position": n}`, a plain file id, or an http(s) URL (Confluence v2 page metadata `headerImage` is the fallback). If the id is the `fileId` of an attachment of the page, that attachment becomes the cover once the files are imported. If it is a URL, it is downloaded only over https, only from the hosts in `CONFLUENCE_COVER_URL_HOSTS`, only from public addresses (every redirect, at most 3, is checked the same way), with a 10 MB and 30 s limit, and only when it really is an image (content type and magic bytes: png, jpeg, gif, webp or svg); otherwise it is a warning and nothing is uploaded. The image is then imported as one more attachment (source id `cover:<pageId>`, uploaded by the page author on the page creation date) and set as the cover. Position is 0 to 100, default 50.
@@ -200,12 +246,18 @@ files inside bodies resolve before their targets exist. The lower-level tools (`
 
 ### What the converter does
 
-Handled: paragraph, headings, bullet/ordered lists, code blocks (language kept), blockquote, rule, tables
-(GFM; block content in a cell is flattened to one line), hardBreak, task lists, decision lists, panels
-(`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; custom becomes `NOTE`), expand / nestedExpand (bold title, then content),
-layouts, mentions (`@[Name](user:<uuid>)`), files (`![name](attachment:<uuid>)`; external images keep their http(s) URL; in
-comments files become `[file: name]` text), status (a code span), dates (`YYYY-MM-DD`), emoji, inline/block/embed cards, link marks, and the
-marks bold, italic, code, strike and link. An emoji is built from `attrs.id` (hex code points), then `attrs.text` with its `\uXXXX` escapes decoded, then the Atlassian ids (`atlassian-check_mark` becomes ✅ and so on), then the shortName.
+Handled: paragraph, headings, bullet/ordered lists, code blocks (language kept), blockquote, rule, tables, hardBreak,
+task lists, decision lists, panels (`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; custom becomes `NOTE`),
+expand / nestedExpand (bold title, then content), layouts, mentions (`@[Name](user:<uuid>)`), files
+(`![name](attachment:<uuid>)`; external images keep their http(s) URL; in comments files become `[file: name]` text),
+status and date chips, emoji, inline/block/embed cards, link marks, and the marks bold, italic, code, strike and link.
+
+- **Tables** stay GFM when GFM can express them: a header row only, no merged cells, no cell color, no column widths, no `wide`/`full-width` layout and one line of inline content per cell. Any other table (also one without a header row) becomes the rich syntax: `th`/`td`, `colspan`/`rowspan`, `data-widths` from `colwidth` (only when every column has one), `data-layout`, `data-header-row` / `data-header-column`, and block content inside the cells. A short row is completed with empty cells, and spans that leave the grid are clamped. Over 500 rows or 100 columns, or a table inside a cell, becomes a flattened GFM table (warning `table too large` / `table nested`).
+- **Cell colors** map to the Sophia palette. The Atlassian table colors map exactly (`#deebff` to `blue-light`, `#b3d4ff` to `blue-medium`, `#4c9aff` to `blue-strong`, and the same for each hue), `#000000` is `black`, `#ffffff`, `transparent` and white mean no color, `var(--ds-…, #hex)` uses its hex, and any other color goes to the nearest palette color with the warning `color approximated`. A value that is not a color gets the warning `color unrecognized`.
+- **Layouts** become `<columns>`, with `width` as an integer percentage (33.33 becomes 33, 66.66 becomes 67; omitted when the columns are about equal). More than 3 columns: the trailing ones are merged into the third (warning `layout columns merged`). A layout inside a layout or a table cell is stacked (warning `layout nested`).
+- **Dates** become `[YYYY-MM-DD](date:YYYY-MM-DD)` (the UTC day of the timestamp); **status** becomes `[TEXT](status:color)` (unknown color: `neutral`, with a warning; `]` is dropped from the label and it is cut at 50 characters).
+- **Emoji** are built from `attrs.id` (hex code points), then `attrs.text` with its `\uXXXX` escapes decoded, then the Atlassian ids and short names (`atlassian-check_mark` becomes ✅; 130 names are mapped), then the shortName. One that is not mapped keeps its `:shortName:` text with the warning `emoji unmapped`.
+- **Labels** are copied by `import_confluence_page` (v2 `GET /pages/{id}/labels`, then `PUT /import/pages/:id/labels`). Names are lowercased, accents are folded and other characters become `-`; personal (`my`) labels are skipped; the PUT replaces the set, so running it again changes nothing. A Sophia without the route (404) only gives the warning `labels not supported by this Sophia`. The summary has a `labels:` line.
 
 Links: a page of the configured site becomes `/sophia/spaces/<KEY>/pages/<uuid>`; `/wiki/x/<tiny>` links are kept as they are
 (warning); a link card to a page of the site uses the title of that Confluence page as its text (one request per page id, cached for the life of the server; a page that is not found is cached too, any other error is a warning `link title unreadable` and not cached; if it cannot be read the old text stays); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
@@ -214,7 +266,7 @@ any other scheme is dropped to text (warning).
 Macros: `jira` becomes the mapped key; `toc`, `children`, `pagetree` and `recently-updated` are dropped; any other macro is
 dropped (a bodied one keeps its content). Each gives a warning `macro <key>`. Unknown nodes become their text with a warning;
 unknown marks (colour, underline, sub/superscript, inline-comment markers) are ignored. Text is escaped so it can never
-form a mention, a file, HTML or a link. Raw HTML is never produced.
+form a mention, a file, HTML or a link. The only HTML produced is the rich table and columns syntax above, built by the converter itself; text can never forge it.
 
 Import writes (members, pages, versions, files, comments) only work in spaces created with
 `import_create_space`; any other space answers 403 `IMPORT_SPACE_NOT_IMPORTED`. The `/import/*` routes
