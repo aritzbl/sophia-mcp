@@ -70,6 +70,8 @@ export interface CfPageInfo {
   createdAt?: string;
   parentId: string | null;
   parentType: string | null;
+  /** `current`, `archived`, `trashed`, `draft`...; undefined when Confluence does not say. */
+  status?: string;
   /** The cover of the page as v2 page metadata reports it (`headerImage`), when it does. */
   headerImage?: { fileId?: string; position?: unknown };
 }
@@ -348,6 +350,7 @@ export class ConfluenceClient {
       createdAt: str(row.createdAt),
       parentId: str(row.parentId) ?? null,
       parentType: str(row.parentType) ?? null,
+      status: str(row.status),
       headerImage: headerImageOf(row),
     };
   }

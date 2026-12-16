@@ -85,6 +85,10 @@ export function describeError(error: unknown): string {
       return 'Sophia has no file storage configured (503), so files cannot be uploaded. Tell the user.';
     case 'SPACE_ARCHIVED':
       return 'The space is archived (409): it is read-only. A space admin has to unarchive it.';
+    case 'PAGE_ARCHIVED':
+      return 'The page, or its parent, is archived (409): it is read-only. Unarchive it first with unarchive_page.';
+    case 'PAGE_NOT_ARCHIVED':
+      return 'The page is not archived (409): there is nothing to unarchive.';
     case 'PAGE_IN_TRASH':
       return 'The page is in the trash (409). Restore it in the web app first.';
     case 'SPACE_KEY_IN_USE':
@@ -99,6 +103,7 @@ export function describeError(error: unknown): string {
         in_future: 'a date is more than 10 minutes in the future; check authored_at / created_at / trashed.at',
         created_after_first_version: 'created_at is later than the first version authored_at; the page cannot be created after its own history starts',
         trashed_before_created: 'trashed.at is earlier than the page created_at',
+        archived_before_created: 'the archive date (the last Confluence version) is earlier than the page created_at',
         before_current: 'these versions are not newer than the page current one: import_page_versions only appends later versions',
       };
       const reason = String(error.details.reason ?? '');

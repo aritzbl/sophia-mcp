@@ -517,7 +517,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). A page that is archived in Confluence (status archived; folders are never archived) is archived in Sophia at the very end, after everything else, with PUT /import/pages/:id/archive: the archiver and the date are the author and date of the LAST Confluence version (the version Confluence creates when archiving; with a single version there is no better data); only that page is archived, not its children, and a re-run answers `archived: already`. Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`, plus `archived` (set, already or failed) for archived pages. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
@@ -820,6 +820,12 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     }
   }
 
+  // Archived in Confluence: the last thing, once everything else of the page is in (the page becomes read-only).
+  // The version Confluence creates when somebody archives is the last one: its author and date are the archiver and the day.
+  const archivedLine = !isFolder && (info as { status?: string }).status === 'archived'
+    ? await applyArchive(sophia, client, { pageId, last: importVersions[importVersions.length - 1], accountId: lastAuthorId(data, info), failures })
+    : undefined;
+
   // 7. Report.
   const { missingAttachments } = isFolder ? { missingAttachments: [] } : await sophia.importCheck(pageId);
   const unique = [...warnings];
@@ -830,6 +836,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     `comments: ${commentsNew} imported, ${commentsKnown} already there`,
   ];
   if (!isFolder) lines.push(`title emoji: ${emoji ?? 'none'}`, coverLine, iconLine, labelsLine);
+  if (archivedLine) lines.push(archivedLine);
   if (failures.length > 0) {
     lines.push(`FAILED (${failures.length}); run it again to retry only these:`, ...failures.slice(0, 5).map((f) => `- ${f}`));
   }
@@ -946,6 +953,36 @@ async function applyLabels(
     if (isRetriable(error)) args.failures.push(`labels: ${why}`);
     else args.warnings.add(`labels refused by Sophia: ${why.slice(0, 120)}`);
     return `labels: failed (${why.slice(0, 200)})`;
+  }
+}
+
+/** The Confluence account that wrote the last version (the one that archived the page, when it is archived). */
+function lastAuthorId(data: PageData, info: { authorId?: string }): string | undefined {
+  return data.versions[data.versions.length - 1]?.authorId ?? info.authorId;
+}
+
+/**
+ * Archives the imported page like Confluence has it (PUT /import/pages/:id/archive, only that page): who and when are the
+ * author and date of the last Confluence version. The route is idempotent (changed: false when it was archived already).
+ * Any failure is one to retry by running the import again.
+ */
+async function applyArchive(
+  sophia: Sophia,
+  client: ConfluenceClient,
+  args: { pageId: string; last: ImportVersion; accountId: string | undefined; failures: string[] },
+): Promise<string> {
+  // The name is only for the summary line: a Confluence failure here must not fail an import that is already in.
+  const displayName = args.accountId
+    ? await client.user(args.accountId).then((user) => user.displayName, () => null)
+    : null;
+  const who = displayName ?? args.last.authorUserId;
+  try {
+    const { changed } = await sophia.importArchive(args.pageId, args.last.authorUserId, args.last.authoredAt);
+    return changed ? `archived: set (Confluence, ${args.last.authoredAt.slice(0, 10)}, ${who})` : 'archived: already';
+  } catch (error) {
+    const why = describeError(error);
+    args.failures.push(`archived: ${why}`);
+    return `archived: failed (${why.slice(0, 200)})`;
   }
 }
 

@@ -58,6 +58,8 @@ export interface Page {
   createdAt: string;
   updatedAt: string;
   trashedAt: string | null;
+  /** Set when the page is archived (read-only); null when it is not. APIs that predate archiving omit it. */
+  archived?: { at: string; by: PersonRef } | null;
   breadcrumbs: { id: string; title: string }[];
   myRole: string | null;
 }
@@ -84,6 +86,23 @@ export interface SearchResult {
   space: { key: string; name: string };
   snippet: string;
   updatedAt: string;
+  /** Only present when the API knows archiving; archived hits come only with includeArchived. */
+  archived?: boolean;
+}
+
+/** One row of the archive list of a space. */
+export interface PageArchiveItem {
+  id: string;
+  parentPageId: string | null;
+  title: string;
+  archivedAt: string;
+  archivedBy: PersonRef;
+}
+
+/** What the import route answers when it archives a page. */
+export interface ImportArchived {
+  archived: { at: string; byUserId: string };
+  changed: boolean;
 }
 
 export interface RecentResult {
@@ -202,8 +221,28 @@ export class Sophia {
     return this.api.get<VersionDetail>(`/pages/${enc(id)}/versions/${version}`);
   }
 
-  search(q: string, spaceKey: string | undefined, limit: number) {
-    return this.api.get<SearchResult[]>('/search', { q, spaceKey, limit });
+  search(q: string, spaceKey: string | undefined, limit: number, includeArchived = false) {
+    return this.api.get<SearchResult[]>('/search', {
+      q,
+      spaceKey,
+      limit,
+      ...(includeArchived ? { includeArchived: true } : {}),
+    });
+  }
+
+  /** Archives a page (editor role). With children: the page and its live descendants; without: its children move up one level. */
+  archivePage(id: string, withChildren: boolean) {
+    return this.api.post<Page>(`/pages/${enc(id)}/archive`, { withChildren });
+  }
+
+  /** Unarchives a page (editor role), with its archived descendants or alone. */
+  unarchivePage(id: string, withChildren: boolean) {
+    return this.api.post<Page>(`/pages/${enc(id)}/unarchive`, { withChildren });
+  }
+
+  /** The archived pages of a space (not the ones in the trash), newest first. */
+  archivedPages(spaceKey: string) {
+    return this.api.get<PageArchiveItem[]>(`/spaces/${enc(spaceKey)}/archive`);
   }
 
   recent(limit: number) {
@@ -343,6 +382,11 @@ export class Sophia {
   /** Replaces the labels of an imported page. Idempotent (same set, same result); a 404 means the API predates labels. */
   importSetLabels(pageId: string, labels: string[]) {
     return this.api.put<unknown>(`/import/pages/${enc(pageId)}/labels`, { labels });
+  }
+
+  /** Archives one imported page (only that page). Idempotent: an archived page answers what it has, changed: false. */
+  importArchive(pageId: string, archivedByUserId: string, archivedAt: string) {
+    return this.api.put<ImportArchived>(`/import/pages/${enc(pageId)}/archive`, { archivedByUserId, archivedAt });
   }
 
   /** Deletes an imported page and its whole subtree (only when all of it came from the import). */

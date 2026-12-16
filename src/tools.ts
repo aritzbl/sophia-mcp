@@ -15,6 +15,7 @@ import {
   WRITE,
 } from './common.js';
 import {
+  archiveLine,
   attachmentLine,
   commentLines,
   recentLine,
@@ -153,6 +154,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
             ? `OLD VERSION ${old.version} of ${page.version} · by ${old.author.displayName} · ${when(old.authoredAt)} UTC`
             : `Version: ${page.version} · updated ${when(page.updatedAt)} UTC by ${page.updatedBy.displayName} · created ${when(page.createdAt)} by ${page.createdBy.displayName}`,
           `Space: ${page.space.key} (${page.space.name}) · your role: ${page.myRole ?? 'admin of all'}${page.trashedAt ? ' · IN THE TRASH' : ''}`,
+          ...(page.archived ? [`Archived ${when(page.archived.at)} UTC by ${page.archived.by.displayName} (read-only)`] : []),
           `URL: ${sophia.pageUrl(page.space.key, page.id)}`,
           `Link inside bodies: ${pagePath(page.space.key, page.id)}`,
           `Path: ${[...page.breadcrumbs.map((b) => b.title), page.title].join(' > ')}`,
@@ -180,17 +182,18 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Search pages',
       description:
-        'Search page titles and text (prefix match) in the spaces you can see, newest first. One line per hit: title · space · page id · updated · plain-text snippet. Use get_page for the whole page.',
+        'Search page titles and text (prefix match) in the spaces you can see, newest first. One line per hit: title · space · page id · updated · plain-text snippet. Use get_page for the whole page. Archived pages (read-only) are left out unless include_archived is true; those hits are marked ARCHIVED.',
       inputSchema: {
         query: z.string().trim().min(1).max(200),
         space_key: spaceKeySchema.optional(),
         limit: limitSchema,
+        include_archived: z.boolean().default(false).describe('Also search archived pages (they are marked ARCHIVED).'),
       },
       annotations: READ,
     },
     (input) =>
       run(async () => {
-        const hits = await sophia.search(input.query, input.space_key, input.limit);
+        const hits = await sophia.search(input.query, input.space_key, input.limit, input.include_archived);
         if (hits.length === 0) return 'No pages match.';
         return hits.map(searchLine).join('\n');
       }),
@@ -291,6 +294,64 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
         }
         const saved = await sophia.setPageLabels(input.page_id, labels);
         return [`Labels of ${input.page_id}: ${saved.length > 0 ? saved.join(', ') : 'none'}`, ...warnings].join('\n');
+      }),
+  );
+
+  // ---- Archive ----
+
+  server.registerTool(
+    'archive_page',
+    {
+      title: 'Archive a page',
+      description:
+        'Archive a page (needs editor role; the token needs pages:write). An archived page is READ-ONLY: it cannot be edited, restored to an older version, moved, commented, or given files, labels, cover or icon, and nothing can be created under it (every such write answers PAGE_ARCHIVED until it is unarchived). It can still be read, unarchived and sent to the trash, and it leaves the page tree, recent pages and (unless include_archived) search; list_archived_pages shows them. with_children=true (default) archives the page and all its live descendants. with_children=false archives only this page: its live children move up one level and take its place, in the same order, as in Confluence.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        with_children: z.boolean().default(true).describe('true: the page and all its descendants; false: only this page, and its children move up one level.'),
+      },
+      annotations: { ...WRITE, idempotentHint: false },
+    },
+    (input) =>
+      run(async () => {
+        const page = await sophia.archivePage(input.page_id, input.with_children);
+        const by = page.archived ? `\nArchived ${when(page.archived.at)} UTC by ${page.archived.by.displayName} (read-only)` : '';
+        return `Archived ${pageSummary(sophia, page)}${by}\n${input.with_children ? 'Its live descendants were archived with it.' : 'Its live children moved up one level.'}`;
+      }),
+  );
+
+  server.registerTool(
+    'unarchive_page',
+    {
+      title: 'Unarchive a page',
+      description:
+        'Bring an archived page back (needs editor role; the token needs pages:write). with_children=true (default) also unarchives all its archived descendants, whenever each was archived; with_children=false unarchives only this page and its archived children stay archived. If the page above it is still archived or in the trash, the page comes back as a root page of its space, at the end.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        with_children: z.boolean().default(true).describe('true: the page and all its archived descendants; false: only this page.'),
+      },
+      annotations: { ...WRITE, idempotentHint: false },
+    },
+    (input) =>
+      run(async () => {
+        const page = await sophia.unarchivePage(input.page_id, input.with_children);
+        return `Unarchived ${pageSummary(sophia, page)}`;
+      }),
+  );
+
+  server.registerTool(
+    'list_archived_pages',
+    {
+      title: 'List the archived pages of a space',
+      description:
+        'The archived pages of a space (not the ones in the trash), newest first, one per line: title · page id · parent page id · who archived it and when. Needs pages:read. Read one with get_page; bring it back with unarchive_page.',
+      inputSchema: { space_key: spaceKeySchema },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const items = await sophia.archivedPages(input.space_key);
+        if (items.length === 0) return `${input.space_key} has no archived pages.`;
+        return `${items.length} archived page(s) in ${input.space_key}:\n${items.map(archiveLine).join('\n')}`;
       }),
   );
 

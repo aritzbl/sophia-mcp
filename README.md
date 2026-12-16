@@ -77,12 +77,15 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `whoami` | The person the token acts as | any |
 | `list_spaces` | Spaces you can see, your role, members | `pages:read` |
 | `get_page_tree` | The page tree of a space (or a subtree) | `pages:read` |
-| `get_page` | Markdown body, labels, version, URL; an older version; history; long bodies in slices | `pages:read` |
-| `search_pages` | Search titles and text | `pages:read` |
+| `get_page` | Markdown body, labels, version, URL, archived state; an older version; history; long bodies in slices | `pages:read` |
+| `search_pages` | Search titles and text; `include_archived` also looks in archived pages | `pages:read` |
 | `recent_pages` | Pages updated last | `pages:read` |
 | `create_page` | New page at the root or under a parent | `pages:write` |
 | `update_page` | New version; needs the version you read, a 409 explains how to re-read and merge | `pages:write` |
 | `set_page_labels` | Replace the labels of a page (names are normalized: lowercase, `a-z 0-9 . _ -`, up to 50) | `pages:write` |
+| `archive_page` | Archive a page (read-only), with its descendants or alone (its children move up one level) | `pages:write` |
+| `unarchive_page` | Bring an archived page back, with its archived descendants or alone | `pages:write` |
+| `list_archived_pages` | The archived pages of a space: title, id, parent, who and when | `pages:read` |
 | `list_comments` / `add_comment` | Threads; comment or reply | `pages:read` / `comments:write` |
 | `list_attachments` | Files of a page, with the token to show each | `pages:read` |
 | `upload_attachment` | Local file onto a page; returns `![name](attachment:<uuid>)` | `attachments:write` |
@@ -99,11 +102,26 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `confluence_inventory` | Reads a Confluence space (read only): pages and folders in import order, versions, files, comments, people; writes a JSON file, answers a summary | none (Confluence credentials) |
 | `confluence_feature_scan` | Read only. Counts which Confluence features the current version of each page of a space (or of up to 500 `page_ids`) uses, plus its labels; writes a JSON file, answers the top 25 features | none (Confluence credentials) |
 | `confluence_preview` | One Confluence page (or version) as Sophia Markdown, with warnings | none (Confluence credentials) |
-| `import_confluence_page` | Reads one Confluence page or folder and imports it with all its versions, files and comments | `import:write` |
+| `import_confluence_page` | Reads one Confluence page or folder and imports it with all its versions, files, comments and labels; archived pages stay archived | `import:write` |
 
 Read tools are marked `readOnlyHint`; write tools `destructiveHint: false`. Only `import_purge_page` deletes, and only imported content (it is marked `destructiveHint: true`).
 Answers are short, one line per item, and cut at 20,000 characters (a page body is read in slices of
 `max_chars`, and the answer says when it is cut so a partial body is never saved).
+
+## Archiving pages
+
+New in 0.5.0. An archived page is **read-only**: it cannot be edited, restored to an older version, moved,
+commented, or given files, labels, cover or icon, and nothing can be created under it. Every such write
+answers `PAGE_ARCHIVED` (409) with the way out: unarchive it first. It can still be read in full (history,
+comments, files), unarchived and sent to the trash. Archived pages leave the page tree, recent pages and
+search (`search_pages` with `include_archived: true` brings them back, marked `ARCHIVED`); `get_page` shows
+an `Archived <date> by <person> (read-only)` line.
+
+- `archive_page { page_id, with_children = true }`: with children it archives the page and all its live descendants. With `with_children: false` only that page is archived and its live children move up one level, as in Confluence.
+- `unarchive_page { page_id, with_children = true }`: with children it also unarchives every archived descendant; alone, the archived children stay archived. If the page above is still archived or in the trash, the page comes back as a root page.
+- `list_archived_pages { space_key }`: title, id, parent, who archived it and when, newest first.
+
+Archiving and unarchiving need the space editor role (and a `pages:write` token); the list needs `pages:read`.
 
 ## Sophia Markdown
 
@@ -258,6 +276,7 @@ status and date chips, emoji, inline/block/embed cards, link marks, and the mark
 - **Dates** become `[YYYY-MM-DD](date:YYYY-MM-DD)` (the UTC day of the timestamp); **status** becomes `[TEXT](status:color)` (unknown color: `neutral`, with a warning; the characters ``[ ] \ ` * _ < > | ~`` are removed from the label, which is written raw, and it is cut at 50 characters; an empty one is dropped with `status empty`). A date without a readable timestamp is never turned into 1970: it keeps its text if it has one and warns `date invalid`.
 - **Emoji** are built from `attrs.id` (hex code points), then `attrs.text` with its `\uXXXX` escapes decoded, then the Atlassian ids and short names (`atlassian-check_mark` becomes ✅; 130 names are mapped), then the shortName. One that is not mapped keeps its `:shortName:` text with the warning `emoji unmapped`.
 - **Labels** are copied by `import_confluence_page` (v2 `GET /pages/{id}/labels`, then `PUT /import/pages/:id/labels`). Names are lowercased, accents are folded and other characters become `-`; personal (`my`) labels are skipped; the set is always sent, an empty one too, and the PUT replaces the labels of the page: a re-import makes them equal to Confluence's (labels added or removed only in Sophia are overwritten) and otherwise changes nothing. A Sophia without the route (404) only gives the warning `labels not supported by this Sophia`. The summary has a `labels:` line.
+- **Archived pages** stay archived. `import_confluence_page` reads the `status` of the Confluence page (v2 `GET /pages/{id}`); when it is `archived` it calls `PUT /import/pages/:id/archive` at the very end, after versions, files, comments, labels, cover and icon. In Confluence, archiving creates a version, so the archiver and the date are the author (through the people mapping, like any version author: an unmapped one stops the import before anything is written) and date of the LAST Confluence version; with a single version there is no better data. Only that page is archived, not its children, and folders are never archived. The route is idempotent: a re-import calls it again and the summary says `archived: already` instead of `archived: set (Confluence, <date>, <person>)`. A `current` page calls nothing.
 
 Links: a page of the configured site becomes `/sophia/spaces/<KEY>/pages/<uuid>`; `/wiki/x/<tiny>` links are kept as they are
 (warning); a link card to a page of the site uses the title of that Confluence page as its text (one request per page id, cached for the life of the server; a page that is not found is cached too, any other error is a warning `link title unreadable` and not cached; if it cannot be read the old text stays); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
@@ -279,7 +298,7 @@ Because files need their page, `import_confluence_page` creates the page with it
 API errors come back as plain sentences the AI can act on: a missing scope (403) names it and says not
 to retry, a version conflict (409) says to re-read, merge and save again, a rejected body says why (link
 scheme, missing file, unknown mention), an unknown file type lists the allowed ones, an expired or
-revoked token (401) says how to create a new one, and 429 asks to wait a minute.
+revoked token (401) says how to create a new one, a write to an archived page (409 `PAGE_ARCHIVED`) says to unarchive it first, and 429 asks to wait a minute.
 
 ## Security
 
