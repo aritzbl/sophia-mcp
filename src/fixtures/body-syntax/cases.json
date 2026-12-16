@@ -1,0 +1,316 @@
+{
+  "_doc": "Shared test vectors for the batch-1 body syntax (contract: nexo/sophia-paridad-tanda1.md section 1). Copy this folder unchanged into sophia-api and sophia-web (test/fixtures/body-syntax/). 'result' is one of: 'blocks' (the file is exactly the listed blocks), 'text' (the whole input renders as literal text / plain paragraphs, nothing rich), 'rejected' (the API refuses the body: disallowed link destination, as for any other bad scheme today). For tables: grid is [rows, columns] after spans; cells lists only cells with attributes. plainTextIncludes / plainTextExcludes apply to the API plain text (search, mail).",
+  "cases": [
+    {
+      "file": "table-basic.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            2,
+            2
+          ],
+          "widths": null,
+          "headerCells": 2,
+          "cells": [
+            {
+              "row": 0,
+              "col": 0,
+              "tag": "th",
+              "bg": "gray-light"
+            },
+            {
+              "row": 1,
+              "col": 0,
+              "tag": "td",
+              "bg": "yellow-light"
+            }
+          ]
+        }
+      ],
+      "plainTextIncludes": [
+        "Producto",
+        "Davipass",
+        "Banco Davivienda"
+      ],
+      "plainTextExcludes": [
+        "<table",
+        "<td",
+        "data-bg"
+      ]
+    },
+    {
+      "file": "table-colspan.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            2,
+            2
+          ],
+          "widths": [
+            160,
+            320
+          ],
+          "headerCells": 1,
+          "cells": [
+            {
+              "row": 0,
+              "col": 0,
+              "tag": "th",
+              "colspan": 2
+            }
+          ]
+        }
+      ],
+      "sortable": false
+    },
+    {
+      "file": "table-header-column.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            3,
+            2
+          ],
+          "widths": [
+            200,
+            500
+          ],
+          "headerColumn": true,
+          "headerCells": 3
+        }
+      ],
+      "dates": [
+        "2025-05-29"
+      ],
+      "mentions": [
+        "11111111-1111-4111-8111-111111111111"
+      ],
+      "plainTextIncludes": [
+        "Fecha",
+        "2025-05-29",
+        "@Tomas Forman",
+        "Última Milla"
+      ],
+      "sortable": false
+    },
+    {
+      "file": "table-rich-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            2,
+            2
+          ],
+          "headerCells": 2
+        }
+      ],
+      "links": [
+        "https://example.com/doc"
+      ],
+      "ticketKeys": [
+        "KOIN-68"
+      ],
+      "sortable": true
+    },
+    {
+      "file": "table-empty-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            2,
+            2
+          ],
+          "headerCells": 2
+        }
+      ]
+    },
+    {
+      "file": "table-rowspan.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            2,
+            2
+          ],
+          "headerCells": 1,
+          "cells": [
+            {
+              "row": 0,
+              "col": 0,
+              "tag": "th",
+              "rowspan": 2,
+              "bg": "blue-medium"
+            }
+          ]
+        }
+      ],
+      "sortable": false
+    },
+    {
+      "file": "bad-table-attr.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-table-ragged.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-table-color.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-table-inline.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-table-nested.md",
+      "result": "text"
+    },
+    {
+      "file": "columns-2.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "count": 2,
+          "widths": null
+        }
+      ],
+      "internalLinks": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "plainTextIncludes": [
+        "Tema 1",
+        "Tema 2"
+      ],
+      "plainTextExcludes": [
+        "<column"
+      ]
+    },
+    {
+      "file": "columns-3-with-table.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "count": 3,
+          "widths": [
+            25,
+            50,
+            25
+          ],
+          "innerTables": 1
+        }
+      ]
+    },
+    {
+      "file": "bad-columns-widths.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-columns-four.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-columns-nested.md",
+      "result": "text"
+    },
+    {
+      "file": "chips-valid.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "paragraph"
+        }
+      ],
+      "dates": [
+        "2025-05-29"
+      ],
+      "statuses": [
+        {
+          "label": "EN CURSO",
+          "color": "green"
+        }
+      ],
+      "plainTextIncludes": [
+        "2025-05-29",
+        "EN CURSO"
+      ],
+      "plainTextExcludes": [
+        "date:",
+        "status:"
+      ]
+    },
+    {
+      "file": "bad-chip-date.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad-chip-status.md",
+      "result": "rejected"
+    },
+    {
+      "file": "other-html.md",
+      "result": "text"
+    },
+    {
+      "file": "table-code-fence.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "note": "lines inside a fenced code block are content, never tags"
+    },
+    {
+      "file": "columns-code-fence.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "count": 2,
+          "widths": null
+        }
+      ],
+      "note": "lines inside a ~~~ fence are content, never tags"
+    },
+    {
+      "file": "columns-empty-column.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "count": 2,
+          "widths": null
+        }
+      ]
+    },
+    {
+      "file": "bad-table-empty-row.md",
+      "result": "text"
+    },
+    {
+      "file": "bad-chip-status-markup.md",
+      "result": "rejected",
+      "note": "status labels are plain text: no [ ] \\ ` * _ < > | ~"
+    }
+  ]
+}

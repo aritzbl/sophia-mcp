@@ -14,6 +14,7 @@ import type { CfAttachment, CfComment, CfNode, CfPageVersion, CfSpaceDetail, CfV
 import { parseEmojiProperty, withTitleEmoji } from './emoji.js';
 import { describeError } from './errors.js';
 import { importId } from './ids.js';
+import { normalizeLabels } from './labels.js';
 import { READ, run, spaceKeySchema } from './common.js';
 import { pagePath, Sophia, ToolInputError } from './sophia.js';
 import { FeatureTally, LabelTally, scanAdf } from './feature-scan.js';
@@ -478,7 +479,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Preview a Confluence page as Sophia Markdown',
       description:
         NEEDS_CONFLUENCE +
-        'Converts one page (or one version of it) to Sophia Markdown with the same code the import uses, and shows the result with the conversion warnings (dropped macros, unmapped people, missing files, links left as they were). The title shows its emoji (property emoji-title-published). Truncated to about 4000 characters. Use it to check the conversion before importing. Writes nothing.',
+        'Converts one page (or one version of it) to Sophia Markdown with the same code the import uses, and shows the result with the conversion warnings (dropped macros, unmapped people, missing files, links left as they were, approximated colors, unmapped emoji, flattened nested tables). Tables, columns and chips show in the Sophia body syntax. The title shows its emoji (property emoji-title-published). Truncated to about 4000 characters. Use it to check the conversion before importing. Writes nothing.',
       inputSchema: {
         page_id: z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.').describe('Confluence page id.'),
         version: z.number().int().min(1).optional().describe('Version number; default the current one.'),
@@ -516,7 +517,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover and icon are set again). Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed) and `icon`. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
@@ -787,6 +788,8 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     });
   }
 
+  const labelsLine = isFolder ? 'labels: none' : await applyLabels(sophia, client, { pageId, contentId: input.content_id, warnings, failures });
+
   let commentsNew = 0;
   let commentsKnown = 0;
   const sophiaComments = new Map<string, string>();
@@ -826,7 +829,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     `files: ${filesNew} imported, ${filesKnown} already there${data.attachments.length === 0 ? '' : `, ${missingAttachments.length} referenced file(s) not ready`}`,
     `comments: ${commentsNew} imported, ${commentsKnown} already there`,
   ];
-  if (!isFolder) lines.push(`title emoji: ${emoji ?? 'none'}`, coverLine, iconLine);
+  if (!isFolder) lines.push(`title emoji: ${emoji ?? 'none'}`, coverLine, iconLine, labelsLine);
   if (failures.length > 0) {
     lines.push(`FAILED (${failures.length}); run it again to retry only these:`, ...failures.slice(0, 5).map((f) => `- ${f}`));
   }
@@ -905,6 +908,44 @@ async function applyCover(
     if (isRetriable(error)) args.failures.push(`cover: ${why}`);
     else warnings.add(`cover refused by Sophia: ${why.slice(0, 120)}`);
     return `cover: failed (${why.slice(0, 200)})`;
+  }
+}
+
+/**
+ * Copies the Confluence labels of a page (v2 GET /pages/{id}/labels) to Sophia with the import route. The route replaces
+ * the set, so a re-run leaves the same labels. Personal ("my") labels stay in Confluence. A Sophia that predates labels
+ * (404) and labels that cannot be read are warnings; any other failure of the PUT is retried by running the import again.
+ */
+async function applyLabels(
+  sophia: Sophia,
+  client: ConfluenceClient,
+  args: { pageId: string; contentId: string; warnings: Set<string>; failures: string[] },
+): Promise<string> {
+  let names: string[];
+  try {
+    const rows = await client.labels(args.contentId);
+    const personal = rows.filter((row) => row.prefix === 'my').length;
+    if (personal > 0) args.warnings.add(`labels personal skipped: ${personal}`);
+    names = rows.filter((row) => row.prefix !== 'my').map((row) => row.name);
+  } catch (error) {
+    args.warnings.add(`labels unreadable: ${error instanceof ConfluenceError ? `HTTP ${error.status}` : describeError(error)}`.slice(0, 160));
+    return 'labels: failed (could not read them from Confluence)';
+  }
+  const { labels, warnings } = normalizeLabels(names);
+  for (const warning of warnings) args.warnings.add(warning);
+  try {
+    // Always sent, an empty set too: the route replaces the labels, so ones removed in Confluence are cleared on a re-run.
+    await sophia.importSetLabels(args.pageId, labels);
+    return labels.length === 0 ? 'labels: none (cleared)' : `labels: set (${labels.length})`;
+  } catch (error) {
+    if (error instanceof SophiaApiError && error.status === 404) {
+      args.warnings.add('labels not supported by this Sophia');
+      return 'labels: skipped (this Sophia has no label routes)';
+    }
+    const why = describeError(error);
+    if (isRetriable(error)) args.failures.push(`labels: ${why}`);
+    else args.warnings.add(`labels refused by Sophia: ${why.slice(0, 120)}`);
+    return `labels: failed (${why.slice(0, 200)})`;
   }
 }
 

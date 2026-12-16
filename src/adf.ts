@@ -1,6 +1,7 @@
 import { attachmentToken } from './attachments.js';
 import { emojiOfNode } from './emoji.js';
 import { importId } from './ids.js';
+import { paletteOf } from './palette.js';
 import { pagePath } from './sophia.js';
 
 /**
@@ -79,6 +80,16 @@ const PANELS: Record<string, string> = {
 const DROPPED_MACROS = new Set(['toc', 'children', 'pagetree', 'recently-updated']);
 
 const TITLE_LIMIT = 80;
+
+/** Limits of the rich table grammar (contract §1.1) and of the columns block (§1.2). */
+const TABLE_MAX_ROWS = 500;
+const TABLE_MAX_COLUMNS = 100;
+const SPAN_MAX = 100;
+const COLUMN_WIDTH_MIN = 40;
+const COLUMN_WIDTH_MAX = 2000;
+const COLUMNS_MAX = 3;
+const STATUS_LABEL_MAX = 50;
+const STATUS_COLORS = new Set(['neutral', 'purple', 'blue', 'red', 'yellow', 'green']);
 
 // ---------------------------------------------------------------- escaping ----
 
@@ -167,11 +178,108 @@ function decodeSlug(slug: string | undefined): string | undefined {
   }
 }
 
+// ------------------------------------------------------------ table layout ----
+
+interface PlacedCell {
+  cell: AdfNode;
+  row: number;
+  col: number;
+  colspan: number;
+  rowspan: number;
+}
+
+interface PlacedGrid {
+  cells: PlacedCell[];
+  columns: number;
+  /** Per row: how many columns no cell covers (a ragged row). */
+  free: number[];
+}
+
+const spanOf = (value: unknown): number => {
+  const span = Math.trunc(Number(value));
+  return Number.isFinite(span) && span > 1 ? Math.min(span, SPAN_MAX) : 1;
+};
+
+/** Where every cell sits once rowspans are accounted for, so spans stay inside the grid. */
+function placeCells(rows: AdfNode[]): PlacedGrid {
+  const taken: Set<number>[] = rows.map(() => new Set<number>());
+  const cells: PlacedCell[] = [];
+  let columns = 0;
+  rows.forEach((row, rowIndex) => {
+    let col = 0;
+    for (const cell of row.content ?? []) {
+      if (!cell || typeof cell !== 'object') continue;
+      while (taken[rowIndex].has(col)) col++;
+      const colspan = spanOf(cell.attrs?.colspan);
+      const rowspan = Math.min(spanOf(cell.attrs?.rowspan), rows.length - rowIndex);
+      for (let r = rowIndex; r < rowIndex + rowspan; r++) for (let c = col; c < col + colspan; c++) taken[r].add(c);
+      cells.push({ cell, row: rowIndex, col, colspan, rowspan });
+      col += colspan;
+      columns = Math.max(columns, col);
+    }
+  });
+  const free = taken.map((used) => {
+    let count = 0;
+    for (let c = 0; c < columns; c++) if (!used.has(c)) count++;
+    return count;
+  });
+  return { cells, columns, free };
+}
+
+/** Column widths in px from the colwidth of the cells; undefined unless every column has one. */
+function columnWidths(grid: PlacedGrid): number[] | undefined {
+  const widths: (number | undefined)[] = Array<number | undefined>(grid.columns).fill(undefined);
+  for (const { cell, col, colspan } of grid.cells) {
+    const colwidth = cell.attrs?.colwidth;
+    if (!Array.isArray(colwidth)) continue;
+    for (let i = 0; i < colspan; i++) {
+      const value = Number(colwidth[i]);
+      if (widths[col + i] === undefined && Number.isFinite(value) && value > 0) widths[col + i] = value;
+    }
+  }
+  if (grid.columns === 0 || widths.some((width) => width === undefined)) return undefined;
+  return (widths as number[]).map((width) => Math.min(COLUMN_WIDTH_MAX, Math.max(COLUMN_WIDTH_MIN, Math.round(width))));
+}
+
+/** The `data-layout` of a table: only wide and full differ from the default text column. */
+function tableLayout(value: unknown): 'wide' | 'full' | undefined {
+  if (value === 'wide') return 'wide';
+  if (value === 'full-width') return 'full';
+  return undefined;
+}
+
+/** One paragraph (or none) with no line break: what a GFM cell can hold. */
+function isOneLine(cell: AdfNode): boolean {
+  const content = (cell.content ?? []).filter((child) => child && typeof child === 'object');
+  if (content.length > 1) return false;
+  if (content.length === 0) return true;
+  const [only] = content;
+  if (only.type !== 'paragraph') return false;
+  return (only.content ?? []).every((child) => child.type !== 'hardBreak' && !BLOCK_TYPES.has(child.type ?? '') && child.type !== 'mediaInline' && child.type !== 'media');
+}
+
+/** Integer percentages (sum 100 ±1) of the column widths; undefined when a width is missing or they are all about equal. */
+function columnPercentages(raw: number[]): number[] | undefined {
+  if (raw.some((width) => !Number.isFinite(width) || width <= 0)) return undefined;
+  const total = raw.reduce((sum, width) => sum + width, 0);
+  const scaled = raw.map((width) => Math.round((width * 100) / total));
+  const sum = scaled.reduce((a, b) => a + b, 0);
+  if (Math.abs(sum - 100) > 1) scaled[scaled.length - 1] += 100 - sum;
+  if (scaled.some((width) => width < 1)) return undefined;
+  const equal = 100 / scaled.length;
+  return scaled.every((width) => Math.abs(width - equal) <= 1) ? undefined : scaled;
+}
+
 // ---------------------------------------------------------------- renderer ----
 
 class Renderer {
   readonly warnings: string[] = [];
   private depth = 0;
+  /** How many rich-table cells / columns blocks we are inside: the grammar does not nest them. */
+  private cellDepth = 0;
+  private columnsDepth = 0;
+  /** The containers that prefix every line (blockquote, panel, list item) we are inside: rich blocks cannot live there. */
+  private containers: string[] = [];
 
   constructor(
     private readonly ctx: AdfContext,
@@ -322,7 +430,7 @@ class Renderer {
         return `${fence}${language}\n${code}\n${fence}`;
       }
       case 'blockquote': {
-        const inner = this.blocks(content);
+        const inner = this.inContainer('blockquote', () => this.blocks(content));
         return inner ? quote(inner) : '';
       }
       case 'rule':
@@ -331,7 +439,7 @@ class Renderer {
         return this.table(node);
       case 'panel': {
         const marker = PANELS[String(attrs.panelType ?? 'info')] ?? 'NOTE';
-        const inner = this.blocks(content);
+        const inner = this.inContainer('panel', () => this.blocks(content));
         return quote(`[!${marker}]${inner ? `\n${inner}` : ''}`);
       }
       case 'expand':
@@ -359,8 +467,9 @@ class Renderer {
       case 'extension':
       case 'bodiedExtension':
         return this.extension(node);
-      case 'doc':
       case 'layoutSection':
+        return this.layout(node);
+      case 'doc':
       case 'layoutColumn':
       case 'tableRow':
       case 'tableCell':
@@ -374,12 +483,21 @@ class Renderer {
     }
   }
 
+  private inContainer<T>(name: string, render: () => T): T {
+    this.containers.push(name);
+    try {
+      return render();
+    } finally {
+      this.containers.pop();
+    }
+  }
+
   private list(node: AdfNode, ordered: boolean): string {
     const start = Number(node.attrs?.order) || 1;
     const lines: string[] = [];
     (node.content ?? []).forEach((item, index) => {
       const marker = ordered ? `${start + index}. ` : '- ';
-      const body = this.blocks(item.content, true);
+      const body = this.inContainer('list item', () => this.blocks(item.content, true));
       if (!body) {
         lines.push(marker.trimEnd());
         return;
@@ -404,20 +522,144 @@ class Renderer {
     return lines;
   }
 
+  /** Columns (contract §1.2): 2 or 3 `<column>`s; more are merged into the third, and a layout inside a layout or a cell is stacked. */
+  private layout(node: AdfNode): string {
+    const columns = (node.content ?? []).filter((child) => child && typeof child === 'object');
+    if (columns.length === 0) return '';
+    const stack = (list: AdfNode[]) => list.map((column) => this.blocks(column.content)).filter(Boolean).join('\n\n');
+    if (this.columnsDepth > 0 || this.cellDepth > 0 || this.containers.length > 0) {
+      const where = this.cellDepth > 0 ? 'a table cell' : this.containers.length > 0 ? `a ${this.containers[this.containers.length - 1]}` : 'another layout';
+      this.warn(`layout nested: inside ${where}, columns stacked`);
+      return stack(columns);
+    }
+    if (columns.length === 1) return stack(columns);
+
+    let groups: AdfNode[][] = columns.map((column) => [column]);
+    if (groups.length > COLUMNS_MAX) {
+      this.warn(`layout columns merged: ${columns.length} columns, the last ${columns.length - COLUMNS_MAX + 1} joined into the third`);
+      groups = [...groups.slice(0, COLUMNS_MAX - 1), groups.slice(COLUMNS_MAX - 1).flat()];
+    }
+    this.columnsDepth++;
+    let bodies: string[];
+    try {
+      bodies = groups.map((group) => group.map((column) => this.blocks(column.content)).filter(Boolean).join('\n\n'));
+    } finally {
+      this.columnsDepth--;
+    }
+    const widths = columnPercentages(groups.map((group) => group.reduce((sum, column) => sum + Number(column.attrs?.width), 0)));
+    const open = widths ? `<columns data-widths="${widths.join(',')}">` : '<columns>';
+    const parts = bodies.map((body) => (body ? `<column>\n\n${body}\n\n</column>` : '<column>\n</column>'));
+    return [open, ...parts, '</columns>'].join('\n');
+  }
+
+  /** The block content of a cell. A fenced code block stays a block inside rich cells. */
+  private cellBlocks(cell: AdfNode): string {
+    this.cellDepth++;
+    try {
+      return this.blocks(cell.content);
+    } finally {
+      this.cellDepth--;
+    }
+  }
+
   private table(node: AdfNode): string {
-    const rows = (node.content ?? []).filter((row) => row && typeof row === 'object');
+    const all = (node.content ?? []).filter((row) => row && typeof row === 'object');
+    // A row with no cells is not valid in the rich grammar (and means nothing in GFM): dropped.
+    const rows = all.filter((row) => (row.content ?? []).some((cell) => cell && typeof cell === 'object'));
+    if (rows.length < all.length) this.warn(`table empty row dropped: ${all.length - rows.length}`);
     if (rows.length === 0) return '';
+    const grid = placeCells(rows);
+
+    if (this.cellDepth > 0) {
+      this.warn('table nested: inside a table cell, flattened');
+      return this.gfmTable(rows);
+    }
+    if (rows.length > TABLE_MAX_ROWS || grid.columns > TABLE_MAX_COLUMNS) {
+      this.warn(`table too large: ${rows.length} rows x ${grid.columns} columns, flattened`);
+      return this.gfmTable(rows);
+    }
+
+    const backgrounds = new Map<AdfNode, string>();
+    const colorWarnings: string[] = [];
+    for (const placed of grid.cells) {
+      const raw = placed.cell.attrs?.background;
+      const result = paletteOf(raw);
+      if (result.unrecognized) colorWarnings.push(`color unrecognized: ${String(raw).slice(0, 60)}`);
+      else if (result.approximated) colorWarnings.push(`color approximated: ${String(raw).slice(0, 60)} -> ${result.name}`);
+      if (result.name) backgrounds.set(placed.cell, result.name);
+    }
+    const widths = columnWidths(grid);
+    const layout = tableLayout(node.attrs?.layout);
+    const headerRow = rows[0] !== undefined && (rows[0].content ?? []).length > 0 && (rows[0].content ?? []).every((cell) => cell.type === 'tableHeader');
+    // Every row starts with a header cell (a rowspan from above counts for the rows it covers).
+    const headerColumn =
+      rows.length > 1 &&
+      rows.every((_row, rowIndex) =>
+        grid.cells.some((placed) => placed.col === 0 && placed.cell.type === 'tableHeader' && placed.row <= rowIndex && rowIndex < placed.row + placed.rowspan),
+      );
+
+    const plain =
+      headerRow &&
+      !widths &&
+      !layout &&
+      backgrounds.size === 0 &&
+      grid.cells.every((placed) => placed.colspan === 1 && placed.rowspan === 1) &&
+      grid.cells.every((placed) => placed.row === 0 || placed.cell.type !== 'tableHeader') &&
+      grid.cells.every((placed) => isOneLine(placed.cell));
+    if (plain) return this.gfmTable(rows);
+    if (this.containers.length > 0) {
+      // A `> ` or indent prefix would break the line-start rule of the tags.
+      this.warn(`table nested: inside a ${this.containers[this.containers.length - 1]}, flattened`);
+      return this.gfmTable(rows);
+    }
+    for (const warning of colorWarnings) this.warn(warning);
+
+    const attributes = [
+      widths ? `data-widths="${widths.join(',')}"` : '',
+      layout ? `data-layout="${layout}"` : '',
+      headerRow ? 'data-header-row' : '',
+      headerColumn ? 'data-header-column' : '',
+    ].filter(Boolean);
+    const lines = [attributes.length > 0 ? `<table ${attributes.join(' ')}>` : '<table>'];
+    rows.forEach((_row, rowIndex) => {
+      lines.push('<tr>');
+      for (const placed of grid.cells.filter((candidate) => candidate.row === rowIndex)) {
+        const tag = placed.cell.type === 'tableHeader' ? 'th' : 'td';
+        const cellAttributes = [
+          placed.colspan > 1 ? `colspan="${placed.colspan}"` : '',
+          placed.rowspan > 1 ? `rowspan="${placed.rowspan}"` : '',
+          backgrounds.has(placed.cell) ? `data-bg="${backgrounds.get(placed.cell)}"` : '',
+        ].filter(Boolean);
+        const open = cellAttributes.length > 0 ? `<${tag} ${cellAttributes.join(' ')}>` : `<${tag}>`;
+        const body = this.cellBlocks(placed.cell);
+        lines.push(body ? `${open}\n\n${body}\n\n</${tag}>` : `${open}\n</${tag}>`);
+      }
+      // A ragged row is completed with empty cells: the grammar needs the whole grid.
+      for (let missing = grid.free[rowIndex] ?? 0; missing > 0; missing--) lines.push('<td>\n</td>');
+      lines.push('</tr>');
+    });
+    lines.push('</table>');
+    return lines.join('\n');
+  }
+
+  /** A GFM table: merged cells, colors and widths are lost; what is inside a cell is flattened to one line. */
+  private gfmTable(rows: AdfNode[]): string {
     const cells = (row: AdfNode) =>
       (row.content ?? []).map((cell) => {
         const parts: string[] = [];
-        for (const child of cell.content ?? []) {
-          if (child.type === 'codeBlock') {
-            // A fenced block cannot live in a table row: one code span instead.
-            const code = (child.content ?? []).map((c) => c.text ?? '').join('').split(/\s+/).filter(Boolean).join(' ');
-            if (code) parts.push(codeSpan(code));
-          } else {
-            parts.push(this.block(child));
+        this.cellDepth++;
+        try {
+          for (const child of cell.content ?? []) {
+            if (child.type === 'codeBlock') {
+              // A fenced block cannot live in a table row: one code span instead.
+              const code = (child.content ?? []).map((c) => c.text ?? '').join('').split(/\s+/).filter(Boolean).join(' ');
+              if (code) parts.push(codeSpan(code));
+            } else {
+              parts.push(this.block(child));
+            }
           }
+        } finally {
+          this.cellDepth--;
         }
         return parts
           .filter(Boolean)
@@ -426,8 +668,6 @@ class Renderer {
           .replace(/\|/g, '\\|')
           .trim();
       });
-    const spans = rows.some((row) => (row.content ?? []).some((cell) => Number(cell.attrs?.colspan) > 1 || Number(cell.attrs?.rowspan) > 1));
-    if (spans) this.warn('table merged cells: content kept, layout not');
     const grid = rows.map(cells);
     const width = Math.max(1, ...grid.map((row) => row.length));
     const padded = grid.map((row) => [...row, ...Array<string>(width - row.length).fill('')]);
@@ -513,14 +753,13 @@ class Renderer {
       case 'emoji':
       {
         const emoji = emojiOfNode(attrs);
+        if (!emoji.literal) this.warn(`emoji unmapped: ${(emoji.text || String(attrs.id ?? 'unknown')).slice(0, 40)}`);
         return emoji.literal ? emoji.text : escapeText(emoji.text);
       }
-      case 'date': {
-        const ms = Number(attrs.timestamp);
-        return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '';
-      }
+      case 'date':
+        return this.date(attrs);
       case 'status':
-        return attrs.text ? codeSpan(String(attrs.text)) : '';
+        return this.status(attrs);
       case 'inlineCard':
       case 'blockCard':
       case 'embedCard':
@@ -544,6 +783,32 @@ class Renderer {
         return escapeText(String(attrs.text ?? ''));
       }
     }
+  }
+
+  /** A date chip (§1.3): the UTC day of the timestamp. A missing or unreadable timestamp never becomes 1970. */
+  private date(attrs: Record<string, unknown>): string {
+    const raw = attrs.timestamp;
+    const ms = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(raw) ? Number(raw) : Number.NaN;
+    const day = Number.isFinite(ms) && Math.abs(ms) < 8.64e15 ? new Date(ms).toISOString().slice(0, 10) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return `[${day}](date:${day})`;
+    this.warn(`date invalid: ${String(raw ?? 'no timestamp').slice(0, 40)}`);
+    const text = typeof attrs.text === 'string' ? attrs.text.trim() : '';
+    return text ? escapeText(text) : '';
+  }
+
+  /** A status chip (§1.4, A2): the label is plain text, so what could be markup is removed, not escaped, then it is cut at 50. */
+  private status(attrs: Record<string, unknown>): string {
+    const label = Array.from(String(attrs.text ?? '').replace(/[[\]\\`*_<>|~]/g, '').replace(/\s+/g, ' ').trim())
+      .slice(0, STATUS_LABEL_MAX)
+      .join('')
+      .trim();
+    if (!label) {
+      this.warn('status empty');
+      return '';
+    }
+    const color = String(attrs.color ?? '').toLowerCase();
+    if (color && !STATUS_COLORS.has(color)) this.warn(`status color unknown: ${color.slice(0, 20)} (neutral)`);
+    return `[${label}](status:${STATUS_COLORS.has(color) ? color : 'neutral'})`;
   }
 
   private mention(attrs: Record<string, unknown>): string {

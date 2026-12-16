@@ -158,7 +158,7 @@ class FakeSophia implements SophiaApi {
     this.calls.push({ method: 'PUT', path, body });
     const status = this.failPut.get(path);
     if (status) throw new SophiaApiError(status, status === 400 ? 'not an image' : 'boom', status === 400 ? 'ATTACHMENT_NOT_IMAGE' : undefined);
-    if (/^\/import\/pages\/[^/]+\/(cover|icon)$/.test(path)) return {} as never;
+    if (/^\/import\/pages\/[^/]+\/(cover|icon|labels)$/.test(path)) return {} as never;
     throw new Error(`Unexpected PUT ${path}`);
   }
 
@@ -177,6 +177,7 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
 
   /** Page properties by page id and key; everything else is a page without that property. */
   let properties: Record<string, Record<string, unknown>> = {};
+  let labelRows: { id: string; name: string; prefix: string }[] = [];
   let space: Record<string, unknown> = {};
   let page100: { number: number; title: string; adf: string }[] = [];
   let resolved: Record<string, string[]> = {};
@@ -203,7 +204,7 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     if (path === '/wiki/download/attachments/555/SPACE') return answer(200, PNG, { raw: true, type: 'image/png' });
     if (path === '/wiki/download/attachments/555/page.html') return answer(200, Buffer.from('<html>login</html>'), { raw: true, type: 'text/html' });
     if (path === '/wiki/download/attachments/555/fake.png') return answer(200, Buffer.from('<html>not a png</html>'), { raw: true, type: 'image/png' });
-    if (path === '/wiki/api/v2/pages/100/labels') return list([{ id: '1', name: 'howto', prefix: 'global' }, { id: '2', name: 'mine', prefix: 'my' }]);
+    if (path === '/wiki/api/v2/pages/100/labels') return list(labelRows);
     if (path === '/wiki/api/v2/pages/200/labels') return answer(403);
     if (path === '/wiki/api/v2/spaces') return list([space]);
     if (path === '/wiki/api/v2/spaces/10/pages') return list([{ id: '100', title: 'Home', spaceId: '10', status: 'current' }, { id: '200', title: 'Plain page', spaceId: '10', status: 'current' }]);
@@ -245,7 +246,8 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
 
   const importPage = (id: string, extra: Record<string, unknown> = {}) =>
     call('import_confluence_page', { content_id: id, content_type: 'page', space_key: 'ENGX', mapping_path: mappingPath, ...extra });
-  const putCalls = () => sophia.writes().filter((c) => c.method === 'PUT');
+  const putCalls = () => sophia.writes().filter((c) => c.method === 'PUT' && !c.path.endsWith('/labels'));
+  const labelCalls = () => sophia.writes().filter((c) => c.path.endsWith('/labels'));
   const created = (id: string) => sophia.writes().find((c) => c.path === '/import/spaces/ENGX/pages' && c.body?.sourceId === id);
   const titles = (id: string) => (created(id)?.body?.versions as { title: string }[]).map((v) => v.title);
 
@@ -272,6 +274,7 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     seen = [];
     resolved = { 'internal.test': ['192.168.1.5'] };
     properties = {};
+    labelRows = [{ id: '1', name: 'howto', prefix: 'global' }, { id: '2', name: 'mine', prefix: 'my' }];
     space = { id: '10', key: 'ENG', name: 'Engineering', type: 'global', homepageId: '100' };
     page100 = [
       { number: 1, title: 'Home', adf: doc(p(t('see '), CARD_300, { type: 'emoji', attrs: { id: '1f4d8', text: '\\uD83D\\uDCD8', shortName: ':closed_book:' } })) },
@@ -335,6 +338,65 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     assert.match(result.text, /\[Target page\]\(\/sophia\/spaces\/ENGX\/pages\//);
     assert.match(result.text, /\)📘$/);
     assert.ok(!result.text.includes('uD83D'));
+  });
+
+  it('copies the page labels to Sophia, normalized, skipping personal ones, and a re-run sends the same set', async () => {
+    labelRows = [
+      { id: '1', name: 'How To', prefix: 'global' },
+      { id: '2', name: 'mine', prefix: 'my' },
+      { id: '3', name: 'Revisión_2024', prefix: 'team' },
+      { id: '4', name: 'how-to', prefix: 'global' },
+      { id: '5', name: '***', prefix: 'global' },
+    ];
+    const first = await importPage('100');
+    assert.equal(first.isError, false, first.text);
+    const pageId = importId('confluence_page', '100');
+    assert.deepEqual(labelCalls().map((c) => [c.method, c.path, c.body]), [['PUT', `/import/pages/${pageId}/labels`, { labels: ['how-to', 'revision_2024'] }]]);
+    assert.match(first.text, /^labels: set \(2\)$/m);
+    assert.match(first.text, /labels personal skipped ×1/);
+    assert.match(first.text, /label dropped ×1/);
+    const again = await importPage('100');
+    assert.equal(again.isError, false, again.text);
+    assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: ['how-to', 'revision_2024'] }, { labels: ['how-to', 'revision_2024'] }]);
+  });
+
+  it('a page without labels still sends the empty set, so labels removed in Confluence are cleared; an unreadable list is a warning', async () => {
+    labelRows = [];
+    const none = await importPage('100');
+    assert.match(none.text, /^labels: none \(cleared\)$/m);
+    assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: [] }]);
+    sophia.reset();
+    labelRows = [{ id: '2', name: 'mine', prefix: 'my' }];
+    await importPage('100');
+    assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: [] }], 'only personal labels: empty set');
+    sophia.reset();
+    const denied = await importPage('200');
+    assert.equal(denied.isError, false, denied.text);
+    assert.match(denied.text, /labels: failed \(could not read them/);
+    assert.match(denied.text, /labels unreadable: HTTP 403/);
+    assert.equal(labelCalls().length, 0, 'nothing is sent when Confluence cannot be read');
+  });
+
+  it('an older Sophia without the label route (404) is a warning and the import still succeeds', async () => {
+    sophia.failPut.set(`/import/pages/${importId('confluence_page', '100')}/labels`, 404);
+    const result = await importPage('100');
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /labels: skipped/);
+    assert.match(result.text, /labels not supported by this Sophia/);
+  });
+
+  it('a 5xx on the labels is a failure to retry; other 4xx is a warning', async () => {
+    const route = `/import/pages/${importId('confluence_page', '100')}/labels`;
+    sophia.failPut.set(route, 500);
+    const down = await importPage('100');
+    assert.equal(down.isError, true);
+    assert.match(down.text, /FAILED/);
+    assert.match(down.text, /labels: /);
+    sophia.reset();
+    sophia.failPut.set(route, 400);
+    const refused = await importPage('100');
+    assert.equal(refused.isError, false, refused.text);
+    assert.match(refused.text, /labels refused by Sophia/);
   });
 
   it('links to Confluence pages use the page title, with one GET per page id', async () => {

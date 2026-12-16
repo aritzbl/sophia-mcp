@@ -1,0 +1,1 @@
+Estado: [X](status:pink).

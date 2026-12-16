@@ -1,4 +1,5 @@
 import type { SophiaApi } from './client.js';
+import { labelNamesOf } from './labels.js';
 
 /** A tool was called with something that cannot work (not an API failure). */
 export class ToolInputError extends Error {}
@@ -217,6 +218,16 @@ export class Sophia {
     return this.api.put<Page>(`/pages/${enc(id)}`, input);
   }
 
+  /** The labels of a page (they follow read access to it). */
+  async pageLabels(pageId: string): Promise<string[]> {
+    return labelNamesOf(await this.api.get<unknown>(`/pages/${enc(pageId)}/labels`));
+  }
+
+  /** Replaces the whole label set of a page (editor role). Answers the saved set. */
+  async setPageLabels(pageId: string, labels: string[]): Promise<string[]> {
+    return labelNamesOf(await this.api.put<unknown>(`/pages/${enc(pageId)}/labels`, { labels }));
+  }
+
   comments(pageId: string) {
     return this.api.get<Comment[]>(`/pages/${enc(pageId)}/comments`);
   }
@@ -327,6 +338,11 @@ export class Sophia {
   /** Sets the page icon (an image attachment of the page). Idempotent. */
   importSetIcon(pageId: string, attachmentId: string) {
     return this.api.put<unknown>(`/import/pages/${enc(pageId)}/icon`, { attachmentId });
+  }
+
+  /** Replaces the labels of an imported page. Idempotent (same set, same result); a 404 means the API predates labels. */
+  importSetLabels(pageId: string, labels: string[]) {
+    return this.api.put<unknown>(`/import/pages/${enc(pageId)}/labels`, { labels });
   }
 
   /** Deletes an imported page and its whole subtree (only when all of it came from the import). */
