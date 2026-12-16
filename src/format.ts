@@ -2,6 +2,7 @@ import { attachmentToken } from './attachments.js';
 import type {
   Attachment,
   Comment,
+  PageArchiveItem,
   RecentResult,
   SearchResult,
   Space,
@@ -66,7 +67,13 @@ export function treeLines(nodes: TreeNode[], rootId?: string): string[] {
 
 export function searchLine(result: SearchResult): string {
   const snippet = result.snippet ? ` — ${truncate(oneLine(result.snippet), 160)}` : '';
-  return `${result.title} · ${result.space.key} · ${result.pageId} · ${when(result.updatedAt)}${snippet}`;
+  const archived = result.archived ? ' · ARCHIVED' : '';
+  return `${result.title} · ${result.space.key} · ${result.pageId} · ${when(result.updatedAt)}${archived}${snippet}`;
+}
+
+/** "title · page id · parent · archived date by person". */
+export function archiveLine(item: PageArchiveItem): string {
+  return `${truncate(item.title, 120)} · ${item.id} · parent ${item.parentPageId ?? 'none (root)'} · archived ${when(item.archivedAt)} UTC by ${item.archivedBy.displayName}`;
 }
 
 export function recentLine(result: RecentResult): string {

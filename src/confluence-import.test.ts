@@ -8,6 +8,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { SophiaApiError } from './client.js';
 import type { SophiaApi } from './client.js';
 import { registerConfluenceTools } from './confluence-tools.js';
 import { importId } from './ids.js';
@@ -103,7 +104,22 @@ class FakeSophia implements SophiaApi {
     throw new Error(`Unexpected POST ${path}`);
   }
 
-  async put(path: string): Promise<never> {
+  /** page id → what the archive route stored. */
+  archived = new Map<string, { at: string; byUserId: string }>();
+  /** When set, the archive route fails with this error. */
+  archiveFails: Error | null = null;
+
+  async put(path: string, body: Record<string, any>): Promise<never> {
+    this.calls.push({ method: 'PUT', path, body });
+    const match = /^\/import\/pages\/([^/]+)\/archive$/.exec(path);
+    if (match) {
+      if (this.archiveFails) throw this.archiveFails;
+      const known = this.archived.get(match[1]);
+      if (known) return { archived: known, changed: false } as never;
+      const saved = { at: body.archivedAt, byUserId: body.archivedByUserId };
+      this.archived.set(match[1], saved);
+      return { archived: saved, changed: true } as never;
+    }
     throw new Error(`Unexpected PUT ${path}`);
   }
 
@@ -142,6 +158,9 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     '302': [{ number: 1, title: 'Another top level', createdAt: '2021-01-01T10:00:00.000Z' }],
     '500': [{ number: 1, title: 'Board child', createdAt: '2021-01-01T10:00:00.000Z' }],
     '400': [{ number: 1, title: 'Child', createdAt: '2021-01-01T10:00:00.000Z' }],
+    // 600 is archived in Confluence: its last version (by acc2) is the one that archived it.
+    '600': [{ number: 1, title: 'Old design', createdAt: '2021-01-01T10:00:00.000Z' }, { number: 2, title: 'Old design', createdAt: '2021-06-01T09:30:00.000Z' }],
+    '601': [{ number: 1, title: 'Current sibling', createdAt: '2021-01-01T10:00:00.000Z' }],
   };
 
   const answer = (status: number, body?: unknown, headers: Record<string, string> = {}) => ({ status, body, headers });
@@ -193,15 +212,16 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     if (path === '/wiki/api/v2/pages/200') {
       return answer(200, { id: '200', title: 'Huge', spaceId: '10', parentId: null, parentType: null, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z', version: { number: 1 }, ...wrap(doc(p(t('x'.repeat(250_000))))) });
     }
-    const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d|5\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
+    if (path === '/wiki/api/v2/pages/600/footer-comments') return list([{ id: 'c600', version: { authorId: 'acc1', createdAt: '2021-02-02T10:00:00.000Z' }, ...wrap(doc(p(t('Why archived?')))) }]);
+    const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d|5\d\d|6\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
     if (extra) {
       const id = extra[1];
       const parent = id === '500' ? { parentId: '777', parentType: 'whiteboard' } : id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
       const own = extraVersions[id].filter((v) => !version || v.number === Number(version));
       const last = own[own.length - 1];
-      if (extra[2] === '/versions') return list(extraVersions[id].map((v) => ({ number: v.number, authorId: 'acc1', createdAt: v.createdAt })));
+      if (extra[2] === '/versions') return list(extraVersions[id].map((v) => ({ number: v.number, authorId: id === '600' && v.number === 2 ? 'acc2' : 'acc1', createdAt: v.createdAt })));
       if (extra[2]) return list([]);
-      return answer(200, { id, title: last.title, spaceId: '10', ...parent, authorId: 'acc1', createdAt: '2021-01-01T10:00:00.000Z', version: { number: last.number }, ...wrap(id === '500' ? doc(p({ type: 'mention', attrs: { id: 'acc2' } }, t(' hi'))) : doc(p(t(last.title)))) });
+      return answer(200, { id, title: last.title, spaceId: '10', status: id === '600' ? 'archived' : 'current', ...parent, authorId: id === '600' && !version ? 'acc2' : 'acc1', createdAt: '2021-01-01T10:00:00.000Z', version: { number: last.number }, ...wrap(id === '500' ? doc(p({ type: 'mention', attrs: { id: 'acc2' } }, t(' hi'))) : doc(p(t(last.title)))) });
     }
     if (path === '/wiki/api/v2/pages/200/versions') return list([{ number: 1, authorId: 'acc1', createdAt: '2020-01-01T10:00:00.000Z' }]);
     if (/^\/wiki\/api\/v2\/pages\/200\/(attachments|footer-comments|inline-comments)$/.test(path)) return list([]);
@@ -257,6 +277,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
   beforeEach(() => {
     sophiaApi.calls = [];
     sophiaApi.puts = [];
+    sophiaApi.archiveFails = null;
     confluenceSeen = [];
   });
 
@@ -391,6 +412,62 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     assert.equal(appended.length, 1);
     assert.deepEqual(appended[0].body?.versions, [{ title: 'Runbook 4', body: 'Fourth', authorUserId: U2, authoredAt: '2020-04-01T10:00:00.000Z' }]);
     assert.equal(sophiaApi.writes().filter((c) => c.path === '/import/spaces/ENGX/pages').length, 0);
+  });
+
+  describe('archived pages', () => {
+    const pageId = importId('confluence_page', '600');
+
+    it('a current page never calls the archive route', async () => {
+      const result = await call('import_confluence_page', importArgs({ content_id: '601' }));
+      assert.equal(result.isError, false, result.text);
+      assert.equal(sophiaApi.calls.filter((c) => c.path.endsWith('/archive')).length, 0);
+      assert.ok(!/archived:/.test(result.text));
+    });
+
+    it('an archived page is archived LAST, by the author and on the date of its last version', async () => {
+      const result = await call('import_confluence_page', importArgs({ content_id: '600' }));
+      assert.equal(result.isError, false, result.text);
+      const writes = sophiaApi.writes();
+      const archive = writes.filter((c) => c.path === `/import/pages/${pageId}/archive`);
+      assert.equal(archive.length, 1);
+      assert.equal(archive[0].method, 'PUT');
+      assert.deepEqual(archive[0].body, { archivedByUserId: U2, archivedAt: '2021-06-01T09:30:00.000Z' });
+      assert.equal(writes[writes.length - 1], archive[0], 'the archive call is the last write');
+      assert.ok(writes.some((c) => c.path === `/import/pages/${pageId}/comments`), 'the comment went in before');
+      assert.ok(writes.findIndex((c) => c.path === `/import/pages/${pageId}/comments`) < writes.indexOf(archive[0]));
+      assert.match(result.text, /archived: set \(Confluence, 2021-06-01, Bo Li\)/);
+      assert.equal(sophiaApi.archived.get(pageId)?.byUserId, U2);
+    });
+
+    it('importing it again answers changed: false as "archived: already"', async () => {
+      const again = await call('import_confluence_page', importArgs({ content_id: '600' }));
+      assert.equal(again.isError, false, again.text);
+      assert.equal(sophiaApi.calls.filter((c) => c.path === `/import/pages/${pageId}/archive`).length, 1, 'it is called again, idempotently');
+      assert.match(again.text, /archived: already/);
+      assert.match(again.text, /versions: 0 imported, 2 already there/);
+    });
+
+    it('a person who is not mapped stops it before writing, the archiver included', async () => {
+      sophiaApi.archived.clear();
+      const result = await call('import_confluence_page', importArgs({ content_id: '600', mapping_path: partialMappingPath }));
+      assert.equal(result.isError, true);
+      assert.match(result.text, /NOTHING was written/);
+      assert.match(result.text, /- acc2 \(.*author of version 2/);
+      assert.equal(sophiaApi.writes().length, 0);
+    });
+
+    it('a refusal of the archive route is a failure to retry, and what was written is reported', async () => {
+      sophiaApi.archived.clear();
+      sophiaApi.archiveFails = new SophiaApiError(400, 'bad date', 'IMPORT_VERSIONS_INVALID', {}, { reason: 'archived_before_created' });
+      const result = await call('import_confluence_page', importArgs({ content_id: '600' }));
+      assert.equal(result.isError, true);
+      assert.match(result.text, /archived: failed/);
+      assert.match(result.text, /FAILED \(1\)/);
+      sophiaApi.archiveFails = null;
+      const retry = await call('import_confluence_page', importArgs({ content_id: '600' }));
+      assert.equal(retry.isError, false, retry.text);
+      assert.match(retry.text, /archived: set/);
+    });
   });
 
   it('stops before writing when a version is over the page size limit', async () => {

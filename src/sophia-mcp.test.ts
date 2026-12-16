@@ -184,6 +184,7 @@ class FakeApi implements SophiaApi {
   labels: string[] | null | undefined = ['howto', 'runbook'];
   pageOverride: Record<string, unknown> = {};
   spaceCount = 3;
+  archiveRows: unknown[] = [];
 
   private record(method: string, path: string, extra: Partial<Call>) {
     this.calls.push({ method, path, ...extra });
@@ -220,8 +221,13 @@ class FakeApi implements SophiaApi {
       ]);
     if (path === `/pages/${P1}/versions/2`)
       return answer({ version: 2, title: 'Old', body: 'older text', author: person(U2, 'Bo'), authoredAt: '2026-11-01T10:00:00Z' });
-    if (path === '/search')
-      return answer([{ pageId: P1, title: 'Runbook', space: { key: 'ENG', name: 'Engineering' }, snippet: 'restart the\nserver', updatedAt: '2026-11-02T10:00:00Z' }]);
+    if (path === '/search') {
+      const hits = [{ pageId: P1, title: 'Runbook', space: { key: 'ENG', name: 'Engineering' }, snippet: 'restart the\nserver', updatedAt: '2026-11-02T10:00:00Z', archived: false }];
+      if (query?.includeArchived === true) hits.push({ pageId: F1, title: 'Old runbook', space: { key: 'ENG', name: 'Engineering' }, snippet: '', updatedAt: '2024-12-19T10:00:00Z', archived: true });
+      return answer(hits);
+    }
+    if (path === '/spaces/ENG/archive')
+      return answer(this.archiveRows);
     if (path === '/pages/recent')
       return answer([{ pageId: P1, title: 'Runbook', space: { key: 'ENG', name: 'Engineering' }, updatedAt: '2026-11-02T10:00:00Z' }]);
     if (path === `/pages/${P1}/comments`)
@@ -247,6 +253,8 @@ class FakeApi implements SophiaApi {
     this.record('POST', path, { body });
     const answer = (value: unknown) => value as never;
     if (path === '/spaces/ENG/pages') return answer(page({ version: 1, title: body.title }));
+    if (path === `/pages/${P1}/archive`) return answer(page({ archived: { at: '2026-12-16T12:00:00.000Z', by: person(U1, 'Ana Perez') } }));
+    if (path === `/pages/${P1}/unarchive`) return answer(page({ archived: null }));
     if (path === `/pages/${P1}/comments`) return answer({ id: 'c9', createdAt: '2026-11-03T10:00:00Z' });
     if (path === `/pages/${P1}/attachments`)
       return answer({
@@ -316,6 +324,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
     api.labels = ['howto', 'runbook'];
     api.pageOverride = {};
     api.spaceCount = 3;
+    api.archiveRows = [];
   });
 
   after(() => client.close());
@@ -324,10 +333,10 @@ describe('Tools, through an MCP client, with a fake API', () => {
     const { tools } = await client.listTools();
     const names = tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, [
-      'add_comment', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
+      'add_comment', 'archive_page', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
       'import_check_page', 'import_comment', 'import_create_space', 'import_ensure_user', 'import_find_users',
-      'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'import_purge_page', 'list_attachments', 'list_comments',
-      'list_spaces', 'recent_pages', 'search_pages', 'set_page_labels', 'update_page', 'upload_attachment', 'whoami',
+      'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'import_purge_page', 'list_archived_pages', 'list_attachments', 'list_comments',
+      'list_spaces', 'recent_pages', 'search_pages', 'set_page_labels', 'unarchive_page', 'update_page', 'upload_attachment', 'whoami',
     ]);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 40, tool.name);
     const text = (name: string) => tools.find((t) => t.name === name)?.description ?? '';
@@ -456,6 +465,88 @@ describe('Tools, through an MCP client, with a fake API', () => {
     const conflict = await call('update_page', { page_id: P1, version: 2, title: 'a', body: 'b' });
     assert.equal(conflict.isError, true);
     assert.match(conflict.text, /read the page again with get_page, merge/);
+  });
+
+  it('archive_page and unarchive_page send withChildren (true by default) and answer like a write', async () => {
+    const archived = await call('archive_page', { page_id: P1 });
+    assert.deepEqual(api.writes()[0], { method: 'POST', path: `/pages/${P1}/archive`, body: { withChildren: true } });
+    assert.match(archived.text, /^Archived Runbook \(/);
+    assert.match(archived.text, /Archived 2026-12-16 12:00 UTC by Ana Perez \(read-only\)/);
+    assert.match(archived.text, /descendants were archived with it/);
+    await call('archive_page', { page_id: P1, with_children: false });
+    assert.deepEqual(api.writes()[1].body, { withChildren: false });
+    const alone = await call('archive_page', { page_id: P1, with_children: false });
+    assert.match(alone.text, /children moved up one level/);
+    api.calls = [];
+    const back = await call('unarchive_page', { page_id: P1 });
+    assert.deepEqual(api.writes()[0], { method: 'POST', path: `/pages/${P1}/unarchive`, body: { withChildren: true } });
+    assert.match(back.text, /^Unarchived Runbook/);
+    await call('unarchive_page', { page_id: P1, with_children: false });
+    assert.deepEqual(api.writes()[1].body, { withChildren: false });
+    const bad = await call('archive_page', { page_id: 'nope' });
+    assert.equal(bad.isError, true);
+  });
+
+  it('the archive tools describe read-only pages and the one-level-up behavior', async () => {
+    const { tools } = await client.listTools();
+    const text = (name: string) => tools.find((t) => t.name === name)?.description ?? '';
+    assert.match(text('archive_page'), /READ-ONLY/);
+    assert.match(text('archive_page'), /move up one level/);
+    assert.match(text('archive_page'), /pages:write/);
+    assert.match(text('unarchive_page'), /root page/);
+    assert.match(text('list_archived_pages'), /pages:read/);
+    assert.match(text('search_pages'), /include_archived/);
+  });
+
+  it('list_archived_pages lists title, id, parent, who and when', async () => {
+    const none = await call('list_archived_pages', { space_key: 'ENG' });
+    assert.equal(none.text, 'ENG has no archived pages.');
+    api.archiveRows = [
+      { id: P1, parentPageId: null, title: 'Transactional Engine', archivedAt: '2024-12-19T10:15:00.000Z', archivedBy: person(U1, 'Ana Perez') },
+      { id: F1, parentPageId: P1, title: 'Wallet', archivedAt: '2024-12-19T10:15:00.000Z', archivedBy: person(U2, 'Bo') },
+    ];
+    const list = await call('list_archived_pages', { space_key: 'ENG' });
+    assert.equal(api.calls.at(-1)?.path, '/spaces/ENG/archive');
+    assert.equal(
+      list.text,
+      `2 archived page(s) in ENG:\nTransactional Engine · ${P1} · parent none (root) · archived 2024-12-19 10:15 UTC by Ana Perez\nWallet · ${F1} · parent ${P1} · archived 2024-12-19 10:15 UTC by Bo`,
+    );
+  });
+
+  it('get_page says when a page is archived and read-only', async () => {
+    const plain = await call('get_page', { page_id: P1 });
+    assert.ok(!/Archived/.test(plain.text));
+    api.pageOverride = { archived: { at: '2024-12-19T10:15:00.000Z', by: person(U2, 'Bo') } };
+    const archived = await call('get_page', { page_id: P1 });
+    assert.match(archived.text, /\nArchived 2024-12-19 10:15 UTC by Bo \(read-only\)\n/);
+  });
+
+  it('search_pages leaves archived pages out unless include_archived, and marks them', async () => {
+    await call('search_pages', { query: 'run' });
+    assert.ok(!('includeArchived' in (api.calls.at(-1)?.query ?? {})), 'false is not sent');
+    const all = await call('search_pages', { query: 'run', include_archived: true });
+    assert.equal(api.calls.at(-1)?.query?.includeArchived, true);
+    const lines = all.text.split('\n');
+    assert.equal(lines.length, 2);
+    assert.ok(!/ARCHIVED/.test(lines[0]));
+    assert.match(lines[1], /^Old runbook · ENG · .* · 2024-12-19 10:00 · ARCHIVED/);
+  });
+
+  it('every write to an archived page explains PAGE_ARCHIVED and how to get out', async () => {
+    api.failWith = new SophiaApiError(409, 'archived', 'PAGE_ARCHIVED');
+    const expected = 'The page, or its parent, is archived (409): it is read-only. Unarchive it first with unarchive_page.';
+    for (const [name, args] of [
+      ['update_page', { page_id: P1, version: 3, title: 'T', body: 'b' }],
+      ['add_comment', { page_id: P1, body: 'hi' }],
+      ['set_page_labels', { page_id: P1, labels: ['a'] }],
+      ['create_page', { space_key: 'ENG', title: 'x', parent_page_id: P2 }],
+    ] as const) {
+      const result = await call(name, args);
+      assert.equal(result.isError, true, name);
+      assert.equal(result.text, expected, name);
+    }
+    assert.equal(describeError(new SophiaApiError(409, 'x', 'PAGE_ARCHIVED')), expected);
+    assert.match(describeError(new SophiaApiError(409, 'x', 'PAGE_NOT_ARCHIVED')), /not archived \(409\)/);
   });
 
   it('comments: lists threads and adds a reply', async () => {

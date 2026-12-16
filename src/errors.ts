@@ -85,6 +85,10 @@ export function describeError(error: unknown): string {
       return 'Sophia has no file storage configured (503), so files cannot be uploaded. Tell the user.';
     case 'SPACE_ARCHIVED':
       return 'The space is archived (409): it is read-only. A space admin has to unarchive it.';
+    case 'PAGE_ARCHIVED':
+      return 'The page, or its parent, is archived (409): it is read-only. Unarchive it first with unarchive_page.';
+    case 'PAGE_NOT_ARCHIVED':
+      return 'The page is not archived (409): there is nothing to unarchive.';
     case 'PAGE_IN_TRASH':
       return 'The page is in the trash (409). Restore it in the web app first.';
     case 'SPACE_KEY_IN_USE':
