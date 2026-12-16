@@ -43,7 +43,107 @@ export const ATLASSIAN_EMOJI: Readonly<Record<string, string>> = {
   calendar: '📅',
   lock: '🔒',
   key: '🔑',
+  // Names the contract lists (§1.6) and the ids Confluence uses for its own set.
+  question_mark: '❓',
+  thumbs_up: '👍',
+  thumbs_down: '👎',
+  star_yellow: '⭐',
+  star_red: '⭐',
+  star_green: '⭐',
+  star_blue: '⭐',
+  star_orange: '⭐',
+  star_purple: '⭐',
+  warning_sign: '⚠️',
+  information: 'ℹ️',
+  information_source: 'ℹ️',
+  heavy_check_mark: '✔️',
+  white_check_mark: '✅',
+  x: '❌',
+  heavy_plus_sign: '➕',
+  heavy_minus_sign: '➖',
+  bulb: '💡',
+  no_entry: '⛔',
+  stop: '🛑',
+  pushpin: '📌',
+  paperclip: '📎',
+  link: '🔗',
+  bell: '🔔',
+  eyes: '👀',
+  point_right: '👉',
+  ok_hand: '👌',
+  raised_hands: '🙌',
+  pray: '🙏',
+  muscle: '💪',
+  '100': '💯',
+  trophy: '🏆',
+  gear: '⚙️',
+  wrench: '🔧',
+  hourglass: '⏳',
+  clock: '🕐',
+  mag: '🔍',
+  book: '📖',
+  clipboard: '📋',
+  chart: '📊',
+  // Smileys.
+  grinning: '😀',
+  smiley: '😃',
+  grin: '😁',
+  laughing: '😆',
+  joy: '😂',
+  rofl: '🤣',
+  slight_smile: '🙂',
+  slightly_smiling_face: '🙂',
+  upside_down: '🙃',
+  blush: '😊',
+  innocent: '😇',
+  heart_eyes: '😍',
+  kissing_heart: '😘',
+  yum: '😋',
+  stuck_out_tongue: '😛',
+  stuck_out_tongue_winking_eye: '😜',
+  sunglasses: '😎',
+  nerd: '🤓',
+  thinking: '🤔',
+  neutral_face: '😐',
+  expressionless: '😑',
+  unamused: '😒',
+  roll_eyes: '🙄',
+  grimacing: '😬',
+  relieved: '😌',
+  pensive: '😔',
+  sleeping: '😴',
+  confused: '😕',
+  slight_frown: '🙁',
+  slightly_frowning_face: '🙁',
+  frowning: '☹️',
+  disappointed: '😞',
+  worried: '😟',
+  cry: '😢',
+  sob: '😭',
+  angry: '😠',
+  rage: '😡',
+  open_mouth: '😮',
+  astonished: '😲',
+  scream: '😱',
+  flushed: '😳',
+  sweat_smile: '😅',
+  sweat: '😓',
+  hugging: '🤗',
+  shrug: '🤷',
+  facepalm: '🤦',
+  partying_face: '🥳',
+  zany_face: '🤪',
+  mask: '😷',
+  skull: '💀',
+  poop: '💩',
+  see_no_evil: '🙈',
 };
+
+/** The emoji of an Atlassian id or short name (`atlassian-check_mark`, `:check_mark:`, `check-mark`); undefined when unknown. */
+export function atlassianEmoji(name: string): string | undefined {
+  const key = name.replace(/^:|:$/g, '').replace(/^atlassian-/i, '').toLowerCase().replace(/[-\s]+/g, '_');
+  return Object.prototype.hasOwnProperty.call(ATLASSIAN_EMOJI, key) ? ATLASSIAN_EMOJI[key] : undefined;
+}
 
 const HEX_PARTS = /^(?:U\+|0x)?[0-9a-f]{2,6}(?:[-\s,_]+(?:U\+|0x)?[0-9a-f]{2,6})*$/i;
 
@@ -88,13 +188,12 @@ export function emojiOfNode(attrs: Record<string, unknown>): { text: string; lit
   const text = typeof attrs.text === 'string' ? attrs.text : '';
   const fromEscapes = decodeEscapes(text);
   if (fromEscapes) return { text: fromEscapes, literal: true };
-  const atlassian = /^atlassian-(.+)$/.exec(id);
-  const mapped = atlassian ? ATLASSIAN_EMOJI[atlassian[1].toLowerCase()] : undefined;
+  const mapped = /^atlassian-/i.test(id) ? atlassianEmoji(id) : undefined;
   if (mapped) return { text: mapped, literal: true };
   if (text) return { text, literal: false };
   const short = typeof attrs.shortName === 'string' ? attrs.shortName : '';
-  const shortMapped = ATLASSIAN_EMOJI[short.replace(/^:|:$/g, '').toLowerCase()];
-  if (shortMapped && /^atlassian-/.test(id)) return { text: shortMapped, literal: true };
+  const shortMapped = short ? atlassianEmoji(short) : undefined;
+  if (shortMapped && /^atlassian-/i.test(id)) return { text: shortMapped, literal: true };
   return { text: short, literal: false };
 }
 

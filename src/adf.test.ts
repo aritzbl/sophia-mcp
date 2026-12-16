@@ -104,9 +104,11 @@ describe('ADF inline', () => {
 
   it('emoji, date, status', () => {
     assert.equal(text([p({ type: 'emoji', attrs: { shortName: ':x:', text: '❌' } })]), '❌');
-    assert.equal(text([p({ type: 'emoji', attrs: { shortName: ':cross_mark:' } })]), ':cross_mark:');
-    assert.equal(text([p({ type: 'date', attrs: { timestamp: '1762905600000' } })]), '2025-11-12');
-    assert.equal(text([p({ type: 'status', attrs: { text: 'LISTO', color: 'green' } })]), '`LISTO`');
+    const unmapped = md([p({ type: 'emoji', attrs: { shortName: ':cross_mark:' } })]);
+    assert.equal(unmapped.markdown, ':cross_mark:');
+    assert.deepEqual(unmapped.warnings, ['emoji unmapped: :cross_mark:']);
+    assert.equal(text([p({ type: 'date', attrs: { timestamp: '1762905600000' } })]), '[2025-11-12](date:2025-11-12)');
+    assert.equal(text([p({ type: 'status', attrs: { text: 'LISTO', color: 'green' } })]), '[LISTO](status:green)');
   });
 });
 
@@ -282,32 +284,26 @@ describe('ADF blocks', () => {
     assert.equal(text([{ type: 'nestedExpand', attrs: { title: 'T' }, content: [p(t('x'))] }]), '**T**\n\nx');
   });
 
-  it('layouts keep their content in order', () => {
+  it('layouts become columns with their content in order', () => {
     assert.equal(
       text([{ type: 'layoutSection', content: [{ type: 'layoutColumn', content: [p(t('izq'))] }, { type: 'layoutColumn', content: [p(t('der'))] }] }]),
-      'izq\n\nder',
+      '<columns>\n<column>\n\nizq\n\n</column>\n<column>\n\nder\n\n</column>\n</columns>',
     );
   });
 
-  it('tables: header row, escaped pipes, block cells on one line, code', () => {
+  it('a table GFM can express stays GFM: header row, escaped pipes, one line per cell', () => {
     const header = { type: 'tableRow', content: [{ type: 'tableHeader', content: [p(t('A'))] }, { type: 'tableHeader', content: [p(t('B'))] }] };
-    const row = {
-      type: 'tableRow',
-      content: [
-        { type: 'tableCell', content: [p(t('1|2'))] },
-        { type: 'tableCell', content: [p(t('x')), { type: 'bulletList', content: [{ type: 'listItem', content: [p(t('y'))] }, { type: 'listItem', content: [p(t('z'))] }] }] },
-      ],
-    };
-    assert.equal(text([{ type: 'table', content: [header, row] }]), '| A | B |\n| --- | --- |\n| 1\\|2 | x - y - z |');
-    const codeRow = { type: 'tableRow', content: [{ type: 'tableCell', content: [{ type: 'codeBlock', content: [t('a\nb')] }] }] };
-    assert.equal(text([{ type: 'table', content: [codeRow] }]), '|  |\n| --- |\n| `a b` |');
+    const row = { type: 'tableRow', content: [{ type: 'tableCell', content: [p(t('1|2'))] }, { type: 'tableCell', content: [p(t('x'))] }] };
+    const result = md([{ type: 'table', content: [header, row] }]);
+    assert.equal(result.markdown, '| A | B |\n| --- | --- |\n| 1\\|2 | x |');
+    assert.deepEqual(result.warnings, []);
   });
 
-  it('merged table cells warn that the layout is lost', () => {
+  it('merged cells no longer warn: the layout is kept as a rich table', () => {
     const row = { type: 'tableRow', content: [{ type: 'tableCell', attrs: { colspan: 2 }, content: [p(t('wide'))] }] };
     const result = md([{ type: 'table', content: [row] }]);
-    assert.match(result.markdown, /wide/);
-    assert.deepEqual(result.warnings, ['table merged cells: content kept, layout not']);
+    assert.equal(result.markdown, '<table>\n<tr>\n<td colspan="2">\n\nwide\n\n</td>\n</tr>\n</table>');
+    assert.deepEqual(result.warnings, []);
   });
 
   it('very deep nesting is flattened with a warning instead of overflowing', () => {
