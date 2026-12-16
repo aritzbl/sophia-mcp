@@ -131,7 +131,7 @@ export const TEXT_COLOR_NAMES: readonly string[] = PALETTE_NAMES.filter(
   (name) => /-(strong|medium)$/.test(name) || name.startsWith('gray-') || name === 'black',
 );
 /** Highlight colors the contract allows (§1.2): `*-light` and `gray-medium`. */
-export const HIGHLIGHT_NAMES: readonly string[] = PALETTE_NAMES.filter((name) => (/-light$/.test(name) && name !== 'gray-light') || name === 'gray-medium');
+export const HIGHLIGHT_NAMES: readonly string[] = PALETTE_NAMES.filter((name) => /-light$/.test(name) || name === 'gray-medium');
 
 const NO_COLOR = new Set(['', 'transparent', 'initial', 'inherit', 'unset', 'currentcolor', 'none']);
 
@@ -152,7 +152,7 @@ const TEXT_EXACT: Readonly<Record<string, string | null>> = {
 
 /** The Atlassian highlight colors (legacy and current palettes) that map exactly. Only `*-light` and `gray-medium` exist for highlights. */
 const HIGHLIGHT_EXACT: Readonly<Record<string, string>> = {
-  '#dcdfe4': 'gray-medium', '#f4f5f7': 'gray-medium', '#dfe1e6': 'gray-medium', '#b3bac5': 'gray-medium', '#c1c7d0': 'gray-medium',
+  '#dcdfe4': 'gray-light', '#f4f5f7': 'gray-light', '#dfe1e6': 'gray-light', '#b3bac5': 'gray-medium', '#c1c7d0': 'gray-medium',
   '#cce0ff': 'blue-light', '#deebff': 'blue-light', '#b3d4ff': 'blue-light', '#e9f2ff': 'blue-light',
   '#c6edfb': 'teal-light', '#e6fcff': 'teal-light', '#b3f5ff': 'teal-light', '#e7f9ff': 'teal-light',
   '#baf3db': 'green-light', '#d3f1a7': 'green-light', '#e3fcef': 'green-light', '#abf5d1': 'green-light', '#dcfff1': 'green-light',
@@ -163,7 +163,7 @@ const HIGHLIGHT_EXACT: Readonly<Record<string, string>> = {
 };
 
 const HUE_WORDS: ReadonlyArray<[RegExp, string]> = [
-  [/gr[ae]y|neutral|subtle/, 'gray'], [/blue/, 'blue'], [/teal/, 'teal'], [/lime|green/, 'green'], [/yellow/, 'yellow'],
+  [/gr[ae]y|neutral/, 'gray'], [/blue/, 'blue'], [/teal/, 'teal'], [/lime|green/, 'green'], [/yellow/, 'yellow'],
   [/orange/, 'orange'], [/red|magenta/, 'red'], [/purple/, 'purple'],
 ];
 
@@ -233,6 +233,5 @@ export function highlightOf(raw: unknown): InlineColorResult {
   const [r, g, b] = rgbOf(hex);
   if (r >= 0xfa && g >= 0xfa && b >= 0xfa) return {};
   if (r + g + b < 120) return { dropped: true };
-  const name = nearest(hex, (candidate) => HIGHLIGHT_NAMES.includes(candidate) || (candidate.startsWith('gray-') && candidate !== 'gray-strong' && candidate !== 'gray-light'));
-  return { name: name.startsWith('gray-') ? 'gray-medium' : name, approximated: true };
+  return { name: nearest(hex, (candidate) => HIGHLIGHT_NAMES.includes(candidate)), approximated: true };
 }

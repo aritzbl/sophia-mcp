@@ -1,0 +1,2 @@
+> [!PANEL bg=]
+> Texto.

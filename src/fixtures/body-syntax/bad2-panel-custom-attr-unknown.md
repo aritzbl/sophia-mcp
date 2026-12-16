@@ -1,0 +1,2 @@
+> [!PANEL color=red]
+> Texto.

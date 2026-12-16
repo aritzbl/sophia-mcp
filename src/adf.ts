@@ -97,7 +97,6 @@ const LABELS_MAX = 10;
 const LABEL_LIMIT_MAX = 50;
 const LABEL_LIMIT_DEFAULT = 10;
 const SUMMARY_MAX = 200;
-const DEFAULT_SUMMARY = 'Detalles';
 
 const TITLE_LIMIT = 80;
 
@@ -614,11 +613,12 @@ class Renderer {
     const iconName = typeof attrs.panelIcon === 'string' ? attrs.panelIcon.trim() : '';
     let icon: string | undefined;
     const segments = iconText ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(iconText)) : [];
-    if (segments.length === 1 && /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(iconText)) icon = iconText;
-    else if (iconText || iconName) {
-      const mapped = emojiFromAttrs(iconText, iconName, typeof attrs.panelIconId === 'string' ? attrs.panelIconId : '');
+    if (segments.length === 1 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(iconText)) icon = iconText;
+    else {
+      const iconId = typeof attrs.panelIconId === 'string' ? attrs.panelIconId : '';
+      const mapped = emojiFromAttrs(iconText, iconName, iconId);
       if (mapped) icon = mapped;
-      else this.warn(`panel icon unmapped: ${(iconText || iconName).slice(0, 40)}`);
+      else if (iconText || iconName || iconId) this.warn(`panel icon unmapped: ${(iconText || iconName || iconId).slice(0, 40)}`);
     }
     const parts = [color.name ? `bg=${color.name}` : '', icon ? `icon=${icon}` : ''].filter(Boolean);
     return parts.length > 0 ? `[!PANEL ${parts.join(' ')}]` : '[!NOTE]';
@@ -646,8 +646,8 @@ class Renderer {
     } finally {
       this.detailsDepth--;
     }
-    const summary = Array.from(title.replace(/[<>\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, SUMMARY_MAX).join('').trim() || DEFAULT_SUMMARY;
-    if (!body) return title ? `**${escapeText(title)}**` : '';
+    const summary = Array.from(title.replace(/[<>\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, SUMMARY_MAX).join('').trim();
+    if (!body) return `<details>\n<summary>${summary}</summary>\n</details>`;
     return `<details>\n<summary>${summary}</summary>\n\n${body}\n\n</details>`;
   }
 
@@ -922,9 +922,7 @@ class Renderer {
           this.warn(`macro contentbylabel: label dropped: ${name.slice(0, 40)}`);
           continue;
         }
-        const written = normal.replace(/[._]+/g, '-').replace(/-+$/, '');
-        if (written !== normal) this.warn(`macro contentbylabel: label changed: ${normal} -> ${written}`);
-        if (written && !labels.includes(written)) labels.push(written);
+        if (!labels.includes(normal)) labels.push(normal);
       }
       if (labels.length > LABELS_MAX) {
         this.warn(`macro contentbylabel: ${labels.length} labels, only the first ${LABELS_MAX} kept`);

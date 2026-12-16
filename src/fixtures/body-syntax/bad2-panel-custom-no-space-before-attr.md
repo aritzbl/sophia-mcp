@@ -1,0 +1,2 @@
+> [!PANELbg=red-light]
+> Texto.

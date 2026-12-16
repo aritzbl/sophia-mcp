@@ -1,0 +1,3471 @@
+{
+  "_doc": "Shared test vectors for the batch-2 body syntax (contract: nexo/sophia-paridad-tanda2.md section 1, plus the amendments in the batch-2 report). Copy the new files unchanged into sophia-api, sophia-web and sophia-mcp next to the batch-1 files; cases.json (batch 1) is untouched. The batch-1 fields keep their meaning (see the _doc of cases.json): 'result' is 'blocks' | 'text' | 'rejected'; links, internalLinks, mentions, ticketKeys, dates, statuses, plainTextIncludes, plainTextExcludes. 'text' means no rich block, chip, card, mark or panel is recognised and the raw first line stays in the plain text (a leading '> ' of that line is ignored). 'rejected' means the API refuses the body (link_scheme), like any other bad destination. Naming: bad2-* files are the fallbacks: result 'text' or 'rejected'; a few use 'blocks' with plainTextIncludes where only an inline tag or a panel marker fails and the rest of the file is a normal paragraph or quote. BATCH-2 FIELDS. (1) blocks: ALL rich blocks of the file, batch 1 and batch 2, flattened in document order (a container comes before its content); paragraphs are never listed. Each has 'in', the nearest container: 'top' | 'column' | 'cell' (a rich table cell) | 'details'. For the batch-2 types every listed key must match exactly; for 'table' and 'columns' only the listed keys are compared (same keys as batch 1). figure: {width: int|null, percent: int|null, align (default 'center' already applied), caption: bool, image: 'attachment'|'external'}. block: {align: 'center'|'end'|null, indent: int|null, childKinds}. toc: {maxLevel} (default 3 applied). children: {depth} (default 1 applied). pages-by-label: {labels: [...] in written order, limit} (default 10 applied). details: {summary: the trimmed text, '' when empty (the renderer shows 'Detalles' / 'Details'), childKinds}. childKinds lists the direct block children of the block content, in order: paragraph, heading, list, code, quote (a blockquote without a panel marker), panel (a blockquote with an [!INFO]-style or [!PANEL] marker), table (GFM), rich-table, columns, figure, block, toc, children, pages-by-label, details, rule (thematic break). An image paragraph is a 'paragraph'. (2) attachmentIds: files shown outside code (lower case, once each, in order); asserted when present. (3) inline: {u: [text], span: [{text, color}], mark: [{text, color}]}, in the order of the OPENING tags; text is the plain text of the pair (inline Markdown flattened: '**x**' gives 'x'). A list that is omitted is asserted empty in every case with result 'blocks' (as dates and statuses are in batch 1). (4) cards: [{title, url, display: 'chip'|'block', icon}] in document order; title is the plain text of the link text; url is the destination without the 'card:' prefix; 'block' means the card is the only child of its paragraph. icon is asserted by the web only: gitlab, github, figma, sharepoint, google-docs, youtube, atlassian, miro, mermaid, kubernetes or link. A host matches exactly or as a subdomain of: gitlab.com; github.com; figma.com; sharepoint.com, onedrive.live.com, 1drv.ms (sharepoint); docs.google.com, drive.google.com (google-docs); youtube.com, youtu.be (youtube); atlassian.net, atlassian.com (atlassian); miro.com; mermaid.live, mermaid.ink (mermaid); kubernetes.io; any other host is 'link'. (5) embeds: [{title, url, render, embedHost?}] in document order. render is 'youtube' | 'figma' | 'loom' (alone in its paragraph and a known provider URL: an iframe whose host is embedHost: www.youtube-nocookie.com, embed.figma.com, www.loom.com), 'block-card' (alone in its paragraph, an unknown host or a URL the provider table cannot turn into an embed URL) or 'chip' (not alone in its paragraph, or inside a GFM table cell). Provider URL table (exact hosts, http or https): YouTube: youtube.com, www.youtube.com, m.youtube.com with /watch?v=ID, /embed/ID or /shorts/ID, and youtu.be/ID, ID being 11 characters of [A-Za-z0-9_-]; Figma: figma.com and www.figma.com with /file/, /design/, /proto/ or /board/ and a non-empty key after it; Loom: loom.com and www.loom.com with /share/ID or /embed/ID, ID being 32 characters of [0-9a-f]. Embed cases assume EMBED_ALLOWED_PROVIDERS at its default (all three). The destination after 'card:' or 'embed:' must be an absolute http(s) URL; anything else makes the body 'rejected'. Card and embed destinations are never listed in 'links'; images are never listed in 'links' either. (6) internalLinks also collects the page ids of cards and embeds that point at https://<host>/sophia/spaces/<KEY>/pages/<uuid>. (7) panels: every panel in document order: {kind: 'info'|'note'|'success'|'warning'|'error'} or {kind: 'custom', bg, icon: string|null} (default bg 'gray-light'). A quote with an invalid marker is a plain quote and is not listed. An omitted 'panels' is asserted empty in every case with result 'blocks'. (8) plainTextExcludes were derived from the recognised blocks: tag names and data- attributes never reach the plain text. The plain text of toc, children and pages-by-label is empty; search and mail include the summary and the content of a details; a card or embed keeps its title and URL in the plain text.",
+  "cases": [
+    {
+      "file": "figure-minimal.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-width-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 480,
+          "percent": null,
+          "align": "wrap-start",
+          "caption": true,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "links": [
+        "https://example.com/ref"
+      ],
+      "plainTextIncludes": [
+        "Caption with inline Markdown"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-percent-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": 50,
+          "align": "end",
+          "caption": true,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextIncludes": [
+        "Un pie de figura."
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-attr-order.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 1200,
+          "percent": null,
+          "align": "start",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "note": "attributes may come in any order",
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-external.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 300,
+          "percent": null,
+          "align": "center",
+          "caption": true,
+          "image": "external"
+        }
+      ],
+      "attachmentIds": [],
+      "plainTextIncludes": [
+        "Imagen externa."
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-aligns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "start",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "end",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "wide",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "full",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "wrap-start",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": null,
+          "align": "wrap-end",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 40,
+          "percent": null,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 4000,
+          "percent": null,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": 10,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": 100,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "note": "min and max of both ranges",
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-caption-inline-marks.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "figure",
+          "in": "top",
+          "width": 400,
+          "percent": null,
+          "align": "center",
+          "caption": true,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "mentions": [
+        "11111111-1111-4111-8111-111111111111"
+      ],
+      "inline": {
+        "u": [
+          "uno"
+        ]
+      },
+      "plainTextIncludes": [
+        "Figura uno por @Ana Prueba"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>",
+        "<u>",
+        "</u>"
+      ]
+    },
+    {
+      "file": "figure-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "figure",
+          "in": "column",
+          "width": null,
+          "percent": 100,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        },
+        {
+          "type": "figure",
+          "in": "cell",
+          "width": 200,
+          "percent": null,
+          "align": "center",
+          "caption": true,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextExcludes": [
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Ver diagrama",
+          "childKinds": [
+            "figure"
+          ]
+        },
+        {
+          "type": "figure",
+          "in": "details",
+          "width": null,
+          "percent": null,
+          "align": "wide",
+          "caption": false,
+          "image": "attachment"
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "plainTextIncludes": [
+        "Ver diagrama"
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<figure",
+        "</figure>"
+      ]
+    },
+    {
+      "file": "figure-bare-image.md",
+      "result": "blocks",
+      "blocks": [],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "note": "a bare image is not a figure"
+    },
+    {
+      "file": "figure-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "attachmentIds": [],
+      "note": "amendment A1: tags (and image tokens) inside a fenced code block are never read"
+    },
+    {
+      "file": "bad2-figure-width-low.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-width-high.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-percent-low.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-percent-high.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-width-and-percent.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-width-px.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-width-leading-zero.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-align-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-align-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-single-quotes.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-attr-style.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-attr-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-value-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-tag-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-tag-not-alone.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-no-blank-line.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-no-blank-before-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-no-image.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-two-images.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-image-with-text.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-caption-two-paragraphs.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-caption-image.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-list-content.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-nested.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-figure-in-quote.md",
+      "result": "text",
+      "note": "block tags never sit inside a quote, panel or list item"
+    },
+    {
+      "file": "inline-u.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "u": [
+          "subrayado",
+          "negrita subrayada"
+        ]
+      },
+      "plainTextIncludes": [
+        "Texto con subrayado y negrita subrayada."
+      ],
+      "plainTextExcludes": [
+        "<u>",
+        "</u>"
+      ]
+    },
+    {
+      "file": "inline-span-colors.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "span": [
+          {
+            "text": "gray-strong",
+            "color": "gray-strong"
+          },
+          {
+            "text": "blue-strong",
+            "color": "blue-strong"
+          },
+          {
+            "text": "teal-strong",
+            "color": "teal-strong"
+          },
+          {
+            "text": "green-strong",
+            "color": "green-strong"
+          },
+          {
+            "text": "yellow-strong",
+            "color": "yellow-strong"
+          },
+          {
+            "text": "orange-strong",
+            "color": "orange-strong"
+          },
+          {
+            "text": "red-strong",
+            "color": "red-strong"
+          },
+          {
+            "text": "purple-strong",
+            "color": "purple-strong"
+          },
+          {
+            "text": "gray-medium",
+            "color": "gray-medium"
+          },
+          {
+            "text": "blue-medium",
+            "color": "blue-medium"
+          },
+          {
+            "text": "teal-medium",
+            "color": "teal-medium"
+          },
+          {
+            "text": "green-medium",
+            "color": "green-medium"
+          },
+          {
+            "text": "yellow-medium",
+            "color": "yellow-medium"
+          },
+          {
+            "text": "orange-medium",
+            "color": "orange-medium"
+          },
+          {
+            "text": "red-medium",
+            "color": "red-medium"
+          },
+          {
+            "text": "purple-medium",
+            "color": "purple-medium"
+          },
+          {
+            "text": "gray-light",
+            "color": "gray-light"
+          },
+          {
+            "text": "black",
+            "color": "black"
+          }
+        ]
+      },
+      "note": "every allowed text color: *-strong, *-medium, gray-light, black",
+      "plainTextIncludes": [
+        "red-strong",
+        "gray-light",
+        "black"
+      ],
+      "plainTextExcludes": [
+        "<span",
+        "</span>"
+      ]
+    },
+    {
+      "file": "inline-mark-colors.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "mark": [
+          {
+            "text": "gray-light",
+            "color": "gray-light"
+          },
+          {
+            "text": "blue-light",
+            "color": "blue-light"
+          },
+          {
+            "text": "teal-light",
+            "color": "teal-light"
+          },
+          {
+            "text": "green-light",
+            "color": "green-light"
+          },
+          {
+            "text": "yellow-light",
+            "color": "yellow-light"
+          },
+          {
+            "text": "orange-light",
+            "color": "orange-light"
+          },
+          {
+            "text": "red-light",
+            "color": "red-light"
+          },
+          {
+            "text": "purple-light",
+            "color": "purple-light"
+          },
+          {
+            "text": "gray-medium",
+            "color": "gray-medium"
+          }
+        ]
+      },
+      "note": "every allowed highlight: *-light and gray-medium",
+      "plainTextIncludes": [
+        "yellow-light",
+        "gray-medium"
+      ],
+      "plainTextExcludes": [
+        "<mark",
+        "</mark>"
+      ]
+    },
+    {
+      "file": "inline-nesting-allowed.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "u": [
+          "a",
+          "b"
+        ],
+        "span": [
+          {
+            "text": "a",
+            "color": "red-strong"
+          },
+          {
+            "text": "c",
+            "color": "blue-strong"
+          }
+        ],
+        "mark": [
+          {
+            "text": "b",
+            "color": "yellow-light"
+          },
+          {
+            "text": "c",
+            "color": "gray-light"
+          }
+        ]
+      },
+      "note": "u, span and mark nest in each other; entries are listed in the order of their opening tags",
+      "plainTextExcludes": [
+        "<u>",
+        "</u>",
+        "<span",
+        "</span>",
+        "<mark",
+        "</mark>"
+      ]
+    },
+    {
+      "file": "inline-with-markdown.md",
+      "result": "blocks",
+      "blocks": [],
+      "links": [
+        "https://example.com/doc"
+      ],
+      "mentions": [
+        "11111111-1111-4111-8111-111111111111"
+      ],
+      "statuses": [
+        {
+          "label": "EN CURSO",
+          "color": "green"
+        }
+      ],
+      "inline": {
+        "mark": [
+          {
+            "text": "ver doc con @Ana Prueba estado EN CURSO",
+            "color": "yellow-light"
+          }
+        ],
+        "span": [
+          {
+            "text": "fuerte",
+            "color": "red-strong"
+          }
+        ]
+      },
+      "note": "inline Markdown works inside the tags; an entry text is the plain text of the pair",
+      "plainTextExcludes": [
+        "<span",
+        "</span>",
+        "<mark",
+        "</mark>"
+      ]
+    },
+    {
+      "file": "inline-in-structures.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "u": [
+          "subrayado",
+          "cursiva"
+        ],
+        "mark": [
+          {
+            "text": "verde",
+            "color": "green-light"
+          }
+        ],
+        "span": [
+          {
+            "text": "azul",
+            "color": "blue-medium"
+          }
+        ]
+      },
+      "plainTextExcludes": [
+        "<u>",
+        "</u>",
+        "<span",
+        "</span>",
+        "<mark",
+        "</mark>"
+      ]
+    },
+    {
+      "file": "inline-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "tags in fenced code and in inline code are never read"
+    },
+    {
+      "file": "bad2-inline-u-unpaired.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "Texto con <u>sin cierre"
+      ],
+      "note": "an unpaired tag is literal text"
+    },
+    {
+      "file": "bad2-inline-u-close-only.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "Texto con cierre suelto</u> fin"
+      ]
+    },
+    {
+      "file": "bad2-inline-across-paragraphs.md",
+      "result": "text",
+      "note": "a pair must sit in one paragraph"
+    },
+    {
+      "file": "bad2-inline-across-emphasis.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "<u>subrayado",
+        "fuera</u>"
+      ],
+      "note": "both tags must be siblings under the same parent node"
+    },
+    {
+      "file": "bad2-inline-self-nested.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "u": [
+          "<u>x"
+        ]
+      },
+      "note": "a tag never nests in itself: the inner opener is literal, the first closer closes the outer pair, the last closer is literal",
+      "plainTextIncludes": [
+        "<u>x</u>"
+      ]
+    },
+    {
+      "file": "bad2-inline-crossing.md",
+      "result": "blocks",
+      "blocks": [],
+      "inline": {
+        "mark": [
+          {
+            "text": "b</u> c",
+            "color": "yellow-light"
+          }
+        ]
+      },
+      "note": "a closing tag pairs only with the innermost open tag of its name: a mismatched closer is literal, an opener left open at the end is literal",
+      "plainTextIncludes": [
+        "<u>a"
+      ]
+    },
+    {
+      "file": "bad2-inline-span-colors.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "span light red <span data-color=\"red-light\">rojo claro</span> fin",
+        "span white <span data-color=\"white\">blanco</span> fin",
+        "span no tone <span data-color=\"red\">rojo</span> fin",
+        "span unknown <span data-color=\"pink-strong\">rosa</span> fin",
+        "span uppercase <span data-color=\"RED-STRONG\">rojo</span> fin"
+      ],
+      "note": "color names outside the allowed set: both tags are literal text"
+    },
+    {
+      "file": "bad2-inline-mark-colors.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "mark strong <mark data-color=\"yellow-strong\">amarillo</mark> fin",
+        "mark medium <mark data-color=\"blue-medium\">azul</mark> fin",
+        "mark gray strong <mark data-color=\"gray-strong\">gris</mark> fin",
+        "mark black <mark data-color=\"black\">negro</mark> fin",
+        "mark white <mark data-color=\"white\">blanco</mark> fin"
+      ],
+      "note": "highlight allows only *-light and gray-medium"
+    },
+    {
+      "file": "bad2-inline-attrs.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "sin atributo <span>x</span> fin",
+        "mark sin atributo <mark>x</mark> fin",
+        "clase <span class=\"a\">x</span> fin",
+        "comillas simples <span data-color='red-strong'>x</span> fin",
+        "extra <span data-color=\"red-strong\" style=\"x\">x</span> fin",
+        "u con atributo <u class=\"a\">x</u> fin",
+        "mayúsculas <U>x</U> fin",
+        "duplicado <span data-color=\"red-strong\" data-color=\"blue-strong\">x</span> fin"
+      ],
+      "note": "span and mark need exactly data-color; u takes no attribute; double quotes only; lowercase tag names"
+    },
+    {
+      "file": "block-align-only.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "block",
+          "in": "top",
+          "align": "center",
+          "indent": null,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextIncludes": [
+        "Texto centrado."
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-indent-only.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "block",
+          "in": "top",
+          "align": null,
+          "indent": 2,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextIncludes": [
+        "Texto con sangría."
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "block",
+          "in": "top",
+          "align": "end",
+          "indent": 3,
+          "childKinds": [
+            "heading",
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextIncludes": [
+        "Título sangrado",
+        "Párrafo con negrita."
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "block",
+          "in": "top",
+          "align": null,
+          "indent": 1,
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "block",
+          "in": "top",
+          "align": "center",
+          "indent": 6,
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "block",
+          "in": "top",
+          "align": "end",
+          "indent": null,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-inline-marks.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "block",
+          "in": "top",
+          "align": "center",
+          "indent": null,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "inline": {
+        "u": [
+          "subrayado"
+        ],
+        "mark": [
+          {
+            "text": "resaltado",
+            "color": "yellow-light"
+          }
+        ]
+      },
+      "plainTextExcludes": [
+        "<block",
+        "</block>",
+        "<u>",
+        "</u>",
+        "<mark",
+        "</mark>"
+      ]
+    },
+    {
+      "file": "block-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        },
+        {
+          "type": "block",
+          "in": "cell",
+          "align": null,
+          "indent": 1,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "block",
+          "in": "column",
+          "align": "center",
+          "indent": null,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Sangrado",
+          "childKinds": [
+            "block"
+          ]
+        },
+        {
+          "type": "block",
+          "in": "details",
+          "align": null,
+          "indent": 4,
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<block",
+        "</block>"
+      ]
+    },
+    {
+      "file": "block-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "amendment A1"
+    },
+    {
+      "file": "bad2-block-indent-0.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-indent-7.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-indent-leading-zero.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-align-start.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-align-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-single-quotes.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-attr-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-attr-wide.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-no-attr.md",
+      "result": "text",
+      "note": "at least one of data-align and data-indent is required"
+    },
+    {
+      "file": "bad2-block-list-content.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-code-content.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-figure-content.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-nested.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-tag-not-alone.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-block-no-blank-before-close.md",
+      "result": "text"
+    },
+    {
+      "file": "toc-default.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 3
+        }
+      ],
+      "note": "default maxLevel 3; the plain text of the block is empty",
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>"
+      ]
+    },
+    {
+      "file": "toc-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 2
+        }
+      ],
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>"
+      ]
+    },
+    {
+      "file": "toc-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 1
+        },
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 6
+        }
+      ],
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>"
+      ]
+    },
+    {
+      "file": "toc-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "toc",
+          "in": "column",
+          "maxLevel": 4
+        }
+      ],
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>"
+      ]
+    },
+    {
+      "file": "toc-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Índice",
+          "childKinds": [
+            "toc"
+          ]
+        },
+        {
+          "type": "toc",
+          "in": "details",
+          "maxLevel": 3
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<toc",
+        "</toc>"
+      ]
+    },
+    {
+      "file": "toc-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "note": "inside a table cell the tags are plain text; the table stays valid",
+      "plainTextIncludes": [
+        "<toc"
+      ]
+    },
+    {
+      "file": "toc-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "amendment A1"
+    },
+    {
+      "file": "bad2-toc-level-0.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-level-7.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-single-quotes.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-level-leading-zero.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-attr-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-blank-between.md",
+      "result": "text",
+      "note": "the tags must sit on two consecutive lines"
+    },
+    {
+      "file": "bad2-toc-with-content.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-self-closing.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-tag-not-alone.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-toc-in-quote.md",
+      "result": "text"
+    },
+    {
+      "file": "children-default.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "children",
+          "in": "top",
+          "depth": 1
+        }
+      ],
+      "note": "default depth 1",
+      "plainTextExcludes": [
+        "<children",
+        "</children>"
+      ]
+    },
+    {
+      "file": "children-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "children",
+          "in": "top",
+          "depth": 2
+        }
+      ],
+      "plainTextExcludes": [
+        "<children",
+        "</children>"
+      ]
+    },
+    {
+      "file": "children-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "children",
+          "in": "top",
+          "depth": 1
+        },
+        {
+          "type": "children",
+          "in": "top",
+          "depth": 3
+        }
+      ],
+      "plainTextExcludes": [
+        "<children",
+        "</children>"
+      ]
+    },
+    {
+      "file": "children-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "children",
+          "in": "column",
+          "depth": 2
+        }
+      ],
+      "plainTextExcludes": [
+        "<children",
+        "</children>"
+      ]
+    },
+    {
+      "file": "children-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Hijas",
+          "childKinds": [
+            "children"
+          ]
+        },
+        {
+          "type": "children",
+          "in": "details",
+          "depth": 1
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<children",
+        "</children>"
+      ]
+    },
+    {
+      "file": "children-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "plainTextIncludes": [
+        "<children"
+      ]
+    },
+    {
+      "file": "bad2-children-depth-0.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-children-depth-4.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-children-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-children-single-quotes.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-children-blank-between.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-children-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "pages-by-label-minimal.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "backend"
+          ],
+          "limit": 10
+        }
+      ],
+      "note": "default limit 10",
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-all.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "backend",
+            "argocd"
+          ],
+          "limit": 25
+        }
+      ],
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-limit-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "a"
+          ],
+          "limit": 1
+        },
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "b"
+          ],
+          "limit": 50
+        }
+      ],
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-ten-labels.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "label-1",
+            "label-2",
+            "label-3",
+            "label-4",
+            "label-5",
+            "label-6",
+            "label-7",
+            "label-8",
+            "label-9",
+            "label-10"
+          ],
+          "limit": 10
+        }
+      ],
+      "note": "10 labels is the maximum",
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-name-chars.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "v1.2",
+            "my_label",
+            "a-b"
+          ],
+          "limit": 10
+        }
+      ],
+      "note": "data-labels also allows \".\" and \"_\" (batch 1 label names); other attribute values stay [a-z0-9,-]",
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-name-100.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "limit": 10
+        }
+      ],
+      "note": "a label name of 100 characters is valid",
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "pages-by-label",
+          "in": "column",
+          "labels": [
+            "backend"
+          ],
+          "limit": 10
+        }
+      ],
+      "plainTextExcludes": [
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Relacionadas",
+          "childKinds": [
+            "pages-by-label"
+          ]
+        },
+        {
+          "type": "pages-by-label",
+          "in": "details",
+          "labels": [
+            "backend"
+          ],
+          "limit": 10
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<pages-by-label",
+        "</pages-by-label>"
+      ]
+    },
+    {
+      "file": "pages-by-label-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "plainTextIncludes": [
+        "<pages-by-label"
+      ]
+    },
+    {
+      "file": "pages-by-label-code-fence.md",
+      "result": "blocks",
+      "blocks": []
+    },
+    {
+      "file": "bad2-pages-by-label-no-labels.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-labels-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-limit-0.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-limit-51.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-limit-leading-zero.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-leading-hyphen.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-leading-dot.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-space.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-empty-entry.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-trailing-comma.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-label-101-chars.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-eleven-labels.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-single-quotes.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-attr-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-blank-between.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-pages-by-label-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "details-minimal.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Click to see the steps",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextIncludes": [
+        "Click to see the steps",
+        "Primer paso."
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-empty-summary.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "an empty summary is stored empty; the renderer shows \"Detalles\" / \"Details\"",
+      "plainTextIncludes": [
+        "Contenido."
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-summary-trim.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Pasos",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "the summary text is trimmed",
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-summary-whitespace-only.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "a whitespace-only summary counts as empty",
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-summary-literal.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Usar **negrita** &amp; [x]",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "the summary is plain text: no Markdown, no entity decoding, kept exactly as written",
+      "plainTextIncludes": [
+        "Usar **negrita** &amp; [x]"
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-summary-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "x",
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "1 and 200 characters",
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-empty-content.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Vacío",
+          "childKinds": []
+        }
+      ],
+      "note": "an empty details: the closing tag follows the summary line directly",
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-rich-content.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Pasos de despliegue",
+          "childKinds": [
+            "heading",
+            "paragraph",
+            "list",
+            "code",
+            "quote",
+            "panel",
+            "panel",
+            "table",
+            "rule",
+            "figure",
+            "block",
+            "toc",
+            "children",
+            "pages-by-label"
+          ]
+        },
+        {
+          "type": "figure",
+          "in": "details",
+          "width": 300,
+          "percent": null,
+          "align": "center",
+          "caption": false,
+          "image": "attachment"
+        },
+        {
+          "type": "block",
+          "in": "details",
+          "align": null,
+          "indent": 1,
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "toc",
+          "in": "details",
+          "maxLevel": 2
+        },
+        {
+          "type": "children",
+          "in": "details",
+          "depth": 1
+        },
+        {
+          "type": "pages-by-label",
+          "in": "details",
+          "labels": [
+            "backend"
+          ],
+          "limit": 10
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "panels": [
+        {
+          "kind": "info"
+        },
+        {
+          "kind": "custom",
+          "bg": "green-light",
+          "icon": "🍓"
+        }
+      ],
+      "note": "any block is allowed except details, columns and a rich table; a GFM pipe table is fine",
+      "plainTextIncludes": [
+        "Pasos de despliegue",
+        "Preparación",
+        "un panel",
+        "Texto con sangría."
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "<figure",
+        "</figure>",
+        "<block",
+        "</block>",
+        "<toc",
+        "</toc>",
+        "<children",
+        "</children>",
+        "<pages-by-label",
+        "</pages-by-label>",
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "details-gfm-table.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Tabla",
+          "childKinds": [
+            "table"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        },
+        {
+          "type": "details",
+          "in": "cell",
+          "summary": "En celda",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "details",
+          "in": "column",
+          "summary": "En columna",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-two-siblings.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Uno",
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Dos",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-code-fence.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Con código",
+          "childKinds": [
+            "code",
+            "paragraph"
+          ]
+        }
+      ],
+      "note": "amendment A1: a closing tag inside a fenced code block does not close the details",
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "details-code-fence-outside.md",
+      "result": "blocks",
+      "blocks": []
+    },
+    {
+      "file": "bad2-details-nested.md",
+      "result": "text",
+      "note": "details inside details: the outer block is text"
+    },
+    {
+      "file": "bad2-details-columns.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-rich-table.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-no-summary.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-summary-late.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-summary-201.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-summary-tag.md",
+      "result": "text",
+      "note": "\"<\" and \">\" are not allowed in a summary"
+    },
+    {
+      "file": "bad2-details-summary-multiline.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-summary-same-line.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-open-attr.md",
+      "result": "text",
+      "note": "details takes no attributes"
+    },
+    {
+      "file": "bad2-details-missing-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-no-blank-after-summary.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-no-blank-before-close.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-details-in-list-item.md",
+      "result": "text",
+      "note": "block tags never sit inside a list item"
+    },
+    {
+      "file": "bad2-details-tag-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "card-chip.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Merge request 12",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "note": "a card inside a sentence is a chip; the plain text keeps title and URL",
+      "plainTextIncludes": [
+        "Merge request 12",
+        "https://gitlab.com/group/repo/-/merge_requests/12"
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-block.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Merge request 12",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "block",
+          "icon": "gitlab"
+        }
+      ],
+      "note": "alone in its paragraph: block card",
+      "plainTextIncludes": [
+        "Merge request 12",
+        "https://gitlab.com/group/repo/-/merge_requests/12"
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-two-in-paragraph.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Uno",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        },
+        {
+          "title": "Dos",
+          "url": "https://github.com/org/repo/pull/3",
+          "display": "chip",
+          "icon": "github"
+        }
+      ],
+      "note": "two cards in one paragraph are both chips",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-empty-title.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "",
+          "url": "https://github.com/org/repo/issues/7?tab=a#c",
+          "display": "block",
+          "icon": "github"
+        }
+      ],
+      "note": "an empty title: the chip shows host and a shortened path",
+      "plainTextIncludes": [
+        "https://github.com/org/repo/issues/7?tab=a#c"
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-markdown-title.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Negrita y código",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "note": "the title is the plain text of the link text",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-icons.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "GitLab",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "block",
+          "icon": "gitlab"
+        },
+        {
+          "title": "GitHub",
+          "url": "https://github.com/org/repo/pull/3",
+          "display": "block",
+          "icon": "github"
+        },
+        {
+          "title": "Figma",
+          "url": "https://www.figma.com/design/AbC123/Mockup",
+          "display": "block",
+          "icon": "figma"
+        },
+        {
+          "title": "SharePoint",
+          "url": "https://contoso.sharepoint.com/:w:/s/team/abc123",
+          "display": "block",
+          "icon": "sharepoint"
+        },
+        {
+          "title": "OneDrive",
+          "url": "https://onedrive.live.com/view.aspx?resid=abc",
+          "display": "block",
+          "icon": "sharepoint"
+        },
+        {
+          "title": "Google Docs",
+          "url": "https://docs.google.com/document/d/abc123/edit",
+          "display": "block",
+          "icon": "google-docs"
+        },
+        {
+          "title": "YouTube",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "display": "block",
+          "icon": "youtube"
+        },
+        {
+          "title": "Atlassian",
+          "url": "https://example.atlassian.net/wiki/spaces/DOC/pages/123",
+          "display": "block",
+          "icon": "atlassian"
+        },
+        {
+          "title": "Miro",
+          "url": "https://miro.com/app/board/uXjVabc=/",
+          "display": "block",
+          "icon": "miro"
+        },
+        {
+          "title": "Mermaid",
+          "url": "https://mermaid.live/edit#pako:abc",
+          "display": "block",
+          "icon": "mermaid"
+        },
+        {
+          "title": "Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/",
+          "display": "block",
+          "icon": "kubernetes"
+        },
+        {
+          "title": "Otro",
+          "url": "https://example.com/page",
+          "display": "block",
+          "icon": "link"
+        }
+      ],
+      "note": "icon: web only (host table in _doc); a host is matched exactly or as a subdomain",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-lookalike-host.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Falso",
+          "url": "https://gitlab.com.example.org/x",
+          "display": "block",
+          "icon": "link"
+        },
+        {
+          "title": "Falso 2",
+          "url": "https://notgithub.com/x",
+          "display": "block",
+          "icon": "link"
+        }
+      ],
+      "note": "lookalike hosts use the generic link icon",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-internal.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Otra página",
+          "url": "https://sophia.example.com/sophia/spaces/LEGACY/pages/22222222-2222-4222-8222-222222222222",
+          "display": "block",
+          "icon": "link"
+        }
+      ],
+      "internalLinks": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "note": "a card to an internal Sophia page counts for page_links",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-internal-chip.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "esa página",
+          "url": "https://sophia.example.com/sophia/spaces/ENG/pages/22222222-2222-4222-8222-222222222222",
+          "display": "chip",
+          "icon": "link"
+        },
+        {
+          "title": "la misma",
+          "url": "https://sophia.example.com/sophia/spaces/ENG/pages/22222222-2222-4222-8222-222222222222",
+          "display": "chip",
+          "icon": "link"
+        }
+      ],
+      "internalLinks": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "note": "internalLinks has each page once",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-and-link.md",
+      "result": "blocks",
+      "blocks": [],
+      "links": [
+        "https://example.com/doc"
+      ],
+      "cards": [
+        {
+          "title": "tarjeta",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "note": "links lists plain http(s) links only; card and embed destinations are never in links",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-in-gfm-cell.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "Tarjeta",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "chip"
+        }
+      ],
+      "note": "a GFM cell has no paragraph: card and embed are chips",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-in-heading.md",
+      "result": "blocks",
+      "blocks": [],
+      "cards": [
+        {
+          "title": "MR",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "card-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "amendment A1: nothing inside code is read, so nothing is rejected"
+    },
+    {
+      "file": "bad2-card-javascript.md",
+      "result": "rejected",
+      "note": "the destination after \"card:\" must be an absolute http or https URL"
+    },
+    {
+      "file": "bad2-card-javascript-uppercase.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-data.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-ftp.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-mailto.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-relative.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-no-scheme.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-empty.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-nested-card.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-file.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-card-mixed.md",
+      "result": "rejected",
+      "note": "one bad destination refuses the whole body"
+    },
+    {
+      "file": "embed-youtube.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        },
+        {
+          "title": "Demo corto",
+          "url": "https://youtu.be/abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        },
+        {
+          "title": "Demo embed",
+          "url": "https://www.youtube.com/embed/abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        },
+        {
+          "title": "Demo short",
+          "url": "https://www.youtube.com/shorts/abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "note": "alone in its paragraph + known provider: iframe; embedHost is the host of the iframe URL",
+      "plainTextIncludes": [
+        "Demo",
+        "https://www.youtube.com/watch?v=abcDEF12345"
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-figma.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Figma 0",
+          "url": "https://www.figma.com/design/AbC123/Mockup?node-id=1-2",
+          "render": "figma",
+          "embedHost": "embed.figma.com"
+        },
+        {
+          "title": "Figma 1",
+          "url": "https://www.figma.com/file/AbC123/Old-Name",
+          "render": "figma",
+          "embedHost": "embed.figma.com"
+        },
+        {
+          "title": "Figma 2",
+          "url": "https://www.figma.com/proto/AbC123/Flow",
+          "render": "figma",
+          "embedHost": "embed.figma.com"
+        },
+        {
+          "title": "Figma 3",
+          "url": "https://www.figma.com/board/AbC123/Jam",
+          "render": "figma",
+          "embedHost": "embed.figma.com"
+        }
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-loom.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Loom 0",
+          "url": "https://www.loom.com/share/0123456789abcdef0123456789abcdef",
+          "render": "loom",
+          "embedHost": "www.loom.com"
+        },
+        {
+          "title": "Loom 1",
+          "url": "https://www.loom.com/embed/0123456789abcdef0123456789abcdef",
+          "render": "loom",
+          "embedHost": "www.loom.com"
+        }
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-empty-title.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "plainTextIncludes": [
+        "https://www.youtube.com/watch?v=abcDEF12345"
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-block-card.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Otro host",
+          "url": "https://example.com/video",
+          "render": "block-card"
+        },
+        {
+          "title": "Canal",
+          "url": "https://www.youtube.com/channel/abc",
+          "render": "block-card"
+        },
+        {
+          "title": "Id corto",
+          "url": "https://www.youtube.com/watch?v=short",
+          "render": "block-card"
+        },
+        {
+          "title": "Plugin",
+          "url": "https://www.figma.com/community/plugin/123",
+          "render": "block-card"
+        },
+        {
+          "title": "Lista",
+          "url": "https://www.loom.com/looms/videos",
+          "render": "block-card"
+        },
+        {
+          "title": "Sin id",
+          "url": "https://youtu.be/",
+          "render": "block-card"
+        }
+      ],
+      "note": "an unknown host, or a known host with a URL the provider table cannot turn into an embed URL: block card",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-lookalike-host.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Falso 0",
+          "url": "https://www.youtube.com.example.org/watch?v=abcDEF12345",
+          "render": "block-card"
+        },
+        {
+          "title": "Falso 1",
+          "url": "https://notyoutube.com/watch?v=abcDEF12345",
+          "render": "block-card"
+        },
+        {
+          "title": "Falso 2",
+          "url": "https://figma.com.example.org/design/AbC123/x",
+          "render": "block-card"
+        },
+        {
+          "title": "Falso 3",
+          "url": "https://loom.com.example.org/share/0123456789abcdef0123456789abcdef",
+          "render": "block-card"
+        }
+      ],
+      "note": "the host must match a provider host exactly: lookalikes are block cards",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-inline-chip.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "este video",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "chip"
+        },
+        {
+          "title": "Uno",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "chip"
+        },
+        {
+          "title": "Dos",
+          "url": "https://example.com/v",
+          "render": "chip"
+        },
+        {
+          "title": "Con texto",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "chip"
+        }
+      ],
+      "note": "an embed that is not alone in its paragraph is a card chip, even for a known provider",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-internal.md",
+      "result": "blocks",
+      "blocks": [],
+      "embeds": [
+        {
+          "title": "Página",
+          "url": "https://sophia.example.com/sophia/spaces/LEGACY/pages/22222222-2222-4222-8222-222222222222",
+          "render": "block-card"
+        }
+      ],
+      "internalLinks": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "note": "counts for page_links; an unknown host renders as a block card",
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        }
+      ],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "plainTextExcludes": [
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Video",
+          "childKinds": [
+            "paragraph"
+          ]
+        }
+      ],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "card:",
+        "embed:"
+      ]
+    },
+    {
+      "file": "embed-code-fence.md",
+      "result": "blocks",
+      "blocks": []
+    },
+    {
+      "file": "bad2-embed-javascript.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-embed-data.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-embed-file.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-embed-empty.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-embed-nested.md",
+      "result": "rejected"
+    },
+    {
+      "file": "bad2-embed-relative.md",
+      "result": "rejected"
+    },
+    {
+      "file": "panel-custom-full.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "green-light",
+          "icon": "🍓"
+        },
+        {
+          "kind": "info"
+        }
+      ],
+      "note": "the existing [!INFO] panel is unchanged",
+      "plainTextIncludes": [
+        "Contenido del panel.",
+        "Panel existente."
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-minimal.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": null
+        }
+      ],
+      "note": "defaults: bg gray-light, no icon",
+      "plainTextIncludes": [
+        "Sin atributos."
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-no-icon.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "blue-medium",
+          "icon": null
+        }
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-no-bg.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "🍓"
+        }
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-order.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "red-strong",
+          "icon": "🥝"
+        }
+      ],
+      "note": "attributes may come in any order",
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-bg-all.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "white",
+          "icon": null
+        },
+        {
+          "kind": "custom",
+          "bg": "black",
+          "icon": null
+        },
+        {
+          "kind": "custom",
+          "bg": "purple-strong",
+          "icon": null
+        },
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": null
+        }
+      ],
+      "note": "any palette name, white and black included",
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-emoji-kinds.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "🍓"
+        },
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "⚠️"
+        },
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "👨‍👩‍👧"
+        },
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "🇦🇷"
+        },
+        {
+          "kind": "custom",
+          "bg": "gray-light",
+          "icon": "👍🏽"
+        }
+      ],
+      "note": "one emoji = one grapheme cluster: plain, with VS16, ZWJ sequence, flag, skin tone",
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-same-line.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "teal-light",
+          "icon": null
+        }
+      ],
+      "note": "as with [!INFO], text may follow the marker on its line",
+      "plainTextIncludes": [
+        "Texto en la misma línea.",
+        "Segunda línea."
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-lowercase-marker.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "teal-light",
+          "icon": "🍓"
+        }
+      ],
+      "note": "the marker word is case-insensitive, like [!INFO]; attribute values are lowercase only",
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-inline-marks.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "yellow-light",
+          "icon": "⚠️"
+        }
+      ],
+      "inline": {
+        "u": [
+          "subrayado"
+        ]
+      },
+      "links": [
+        "https://example.com/p"
+      ],
+      "plainTextExcludes": [
+        "[!PANEL",
+        "<u>",
+        "</u>"
+      ]
+    },
+    {
+      "file": "panel-custom-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "red-light",
+          "icon": "🍓"
+        }
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        }
+      ],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "blue-light",
+          "icon": null
+        }
+      ],
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-custom-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Con panel",
+          "childKinds": [
+            "panel"
+          ]
+        }
+      ],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "orange-light",
+          "icon": "🥝"
+        }
+      ],
+      "plainTextExcludes": [
+        "<details",
+        "<summary",
+        "</details>",
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "panel-existing-unchanged.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "info"
+        },
+        {
+          "kind": "note"
+        },
+        {
+          "kind": "success"
+        },
+        {
+          "kind": "warning"
+        },
+        {
+          "kind": "error"
+        }
+      ],
+      "note": "the five existing panel types, unchanged"
+    },
+    {
+      "file": "panel-custom-quote-and-panel.md",
+      "result": "blocks",
+      "blocks": [],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "gray-medium",
+          "icon": null
+        }
+      ],
+      "note": "a quote without a marker stays a quote",
+      "plainTextExcludes": [
+        "[!PANEL"
+      ]
+    },
+    {
+      "file": "bad2-panel-custom-bg-unknown.md",
+      "result": "text",
+      "note": "the marker is invalid: the quote stays a plain quote and its first line stays literal text"
+    },
+    {
+      "file": "bad2-panel-custom-bg-uppercase.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-bg-quoted.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-bg-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-icon-two-emojis.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-icon-text.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-icon-digit.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-icon-empty.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-attr-unknown.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-attr-duplicate.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-spaces-around-equals.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-no-space-before-attr.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-comma.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-icon-space-two.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-not-in-quote.md",
+      "result": "text"
+    },
+    {
+      "file": "bad2-panel-custom-not-first-line.md",
+      "result": "blocks",
+      "blocks": [],
+      "plainTextIncludes": [
+        "[!PANEL bg=red-light]"
+      ],
+      "note": "the marker must open the quote",
+      "panels": []
+    },
+    {
+      "file": "page-batch2-mixed.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 2
+        },
+        {
+          "type": "block",
+          "in": "top",
+          "align": "center",
+          "indent": null,
+          "childKinds": [
+            "paragraph"
+          ]
+        },
+        {
+          "type": "figure",
+          "in": "top",
+          "width": null,
+          "percent": 60,
+          "align": "center",
+          "caption": true,
+          "image": "attachment"
+        },
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Pasos",
+          "childKinds": [
+            "list",
+            "paragraph"
+          ]
+        },
+        {
+          "type": "pages-by-label",
+          "in": "top",
+          "labels": [
+            "backend",
+            "argocd"
+          ],
+          "limit": 5
+        },
+        {
+          "type": "children",
+          "in": "top",
+          "depth": 2
+        }
+      ],
+      "attachmentIds": [
+        "28889183-4dae-5aeb-9dba-069d57c47c76"
+      ],
+      "panels": [
+        {
+          "kind": "custom",
+          "bg": "yellow-light",
+          "icon": "⚠️"
+        }
+      ],
+      "inline": {
+        "span": [
+          {
+            "text": "alerta",
+            "color": "red-strong"
+          }
+        ]
+      },
+      "cards": [
+        {
+          "title": "el MR",
+          "url": "https://gitlab.com/group/repo/-/merge_requests/12",
+          "display": "chip",
+          "icon": "gitlab"
+        }
+      ],
+      "embeds": [
+        {
+          "title": "Demo",
+          "url": "https://www.youtube.com/watch?v=abcDEF12345",
+          "render": "youtube",
+          "embedHost": "www.youtube-nocookie.com"
+        }
+      ],
+      "note": "a page that uses every batch-2 feature at once",
+      "plainTextIncludes": [
+        "Guía de servicio",
+        "Resumen con alerta.",
+        "Arquitectura general.",
+        "Revisar antes de desplegar.",
+        "Pasos"
+      ],
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>",
+        "<block",
+        "</block>",
+        "<figure",
+        "</figure>",
+        "<details",
+        "<summary",
+        "</details>",
+        "<pages-by-label",
+        "</pages-by-label>",
+        "<children",
+        "</children>",
+        "[!PANEL",
+        "<span",
+        "</span>",
+        "card:",
+        "embed:"
+      ]
+    }
+  ]
+}
