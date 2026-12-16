@@ -177,6 +177,44 @@ Bodies are GitHub-flavoured Markdown. Raw HTML is not rendered. The extras:
   ```
 
   Two or three columns; `data-widths` are optional integer percentages that add up to 100 (plus or minus 1). Tables can go inside a column, columns cannot.
+- Inline marks: `<u>text</u>`, `<span data-color="red-strong">text</span>` (text colors: `*-strong`, `*-medium`, `gray-light`, `black`) and `<mark data-color="yellow-light">text</mark>` (highlights: `*-light`, `gray-medium`). They pair inside one paragraph, never across emphasis or a link, and never nest in themselves.
+- Figure (image size, alignment, caption), block alignment and indentation, expand, and the macro blocks. Block tags sit alone on their line, with a blank line after the opening tag and before the closing one:
+
+  ```
+  <figure data-width="480" data-align="center">
+
+  ![diagram.png](attachment:<uuid>)
+
+  Caption with **inline** Markdown.
+
+  </figure>
+
+  <block data-align="center" data-indent="2">
+
+  A paragraph or heading.
+
+  </block>
+
+  <details>
+  <summary>Click to see the steps</summary>
+
+  Any block except another details, columns or a rich table.
+
+  </details>
+
+  <toc data-max-level="3">
+  </toc>
+
+  <children data-depth="2">
+  </children>
+
+  <pages-by-label data-labels="backend,argocd" data-limit="10">
+  </pages-by-label>
+  ```
+
+  `data-width` is px (40 to 4000) or `data-percent` (10 to 100), never both; `data-align` is `center`, `start`, `end`, `wide`, `full`, `wrap-start` or `wrap-end`. `block` takes `data-align` (`center` or `end`) and/or `data-indent` (1 to 6). `<summary>` is one line of literal text (up to 200 characters, no `<` or `>`). `toc`, `children` (`data-depth` 1 to 3) and `pages-by-label` (1 to 10 label names, `data-limit` 1 to 50) have no content and are text inside a table cell. No block tag is read inside a quote, panel or list item.
+- Link cards and embeds: `[Title](card:https://gitlab.com/group/repo/-/merge_requests/12)` and, alone in its paragraph, `[Title](embed:https://www.youtube.com/watch?v=ID)` (YouTube, Figma and Loom embed; any other host is a block card). The URL must be absolute `http(s)`.
+- Custom panel: `> [!PANEL bg=green-light icon=🍓]` followed by the content; `bg` is a palette name, `icon` one emoji, both optional.
 - Labels are not part of the body: `get_page` lists them and `set_page_labels` replaces them.
 
 ## Migrating Confluence
@@ -265,14 +303,20 @@ files inside bodies resolve before their targets exist. The lower-level tools (`
 ### What the converter does
 
 Handled: paragraph, headings, bullet/ordered lists, code blocks (language kept), blockquote, rule, tables, hardBreak,
-task lists, decision lists, panels (`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; custom becomes `NOTE`),
-expand / nestedExpand (bold title, then content), layouts, mentions (`@[Name](user:<uuid>)`), files
+task lists, decision lists, panels (`> [!INFO]`, `NOTE`, `SUCCESS`, `WARNING`, `ERROR`; a custom panel becomes `> [!PANEL bg=… icon=…]`),
+expand / nestedExpand (`<details>`), layouts, mentions (`@[Name](user:<uuid>)`), files
 (`![name](attachment:<uuid>)`; external images keep their http(s) URL; in comments files become `[file: name]` text),
 status and date chips, emoji, inline/block/embed cards, link marks, and the marks bold, italic, code, strike and link.
 
 - **Tables** stay GFM when GFM can express them: a header row only, no merged cells, no cell color, no column widths, no `wide`/`full-width` layout and one line of inline content per cell. Any other table (also one without a header row) becomes the rich syntax: `th`/`td`, `colspan`/`rowspan`, `data-widths` from `colwidth` (only when every column has one), `data-layout`, `data-header-row` / `data-header-column`, and block content inside the cells. A short row is completed with empty cells, and spans that leave the grid are clamped. Over 500 rows or 100 columns, or a table inside a cell, becomes a flattened GFM table (warning `table too large` / `table nested`).
 - **Cell colors** map to the Sophia palette. The Atlassian table colors map exactly (`#deebff` to `blue-light`, `#b3d4ff` to `blue-medium`, `#4c9aff` to `blue-strong`, and the same for each hue), `#000000` is `black`, `#ffffff`, `transparent` and white mean no color, `var(--ds-…, #hex)` uses its hex, and any other color goes to the nearest palette color with the warning `color approximated`. A value that is not a color gets the warning `color unrecognized`.
 - **Layouts** become `<columns>`, with `width` as an integer percentage (33.33 becomes 33, 66.66 becomes 67; omitted when the columns are about equal). More than 3 columns: the trailing ones are merged into the third (warning `layout columns merged`). A layout inside a layout, a table cell, a panel, a blockquote or a list item is stacked (warning `layout nested`), and a rich table in a panel, blockquote or list item is written as a flattened GFM table (warning `table nested`), because a `> ` or indent prefix would break the line-start rule of the tags. A row without cells is dropped (warning `table empty row dropped`). Code blocks in cells and columns are written with a fence longer than any backtick run inside, always closed.
+- **Images** (`mediaSingle`) become a `<figure>` when they carry a size, an alignment or a caption: `widthType=pixel` gives `data-width` (40 to 4000), any other width gives `data-percent` (10 to 99; 100 and the `wide` / `full-width` layouts carry no size), and `layout` gives `data-align` (`align-start` `start`, `align-end` `end`, `wide`, `full-width` `full`, `wrap-left` `wrap-start`, `wrap-right` `wrap-end`; `center` is the default). The `caption` becomes the caption paragraph. A plain centered image stays a bare image. Where a figure cannot go (a panel, quote or list item) it drops to a bare image with the warning `figure nested`.
+- **Text color, highlight and underline** (marks `textColor`, `backgroundColor`, `underline`) become `<span data-color>`, `<mark data-color>` and `<u>`. Text colors map to `*-strong` (dark and vivid Atlassian shades), `*-medium` (bright ones), `gray-*` or `black`; highlights to `*-light` or `gray-medium`. The default text colors (`#172b4d`, `#091e42`) and a white highlight write nothing. `var(--ds-…, #hex)` uses its hex; without a hex the hue in the token name is used. Any other color goes to the nearest allowed name with the warning `color approximated`; an unreadable one gives `color unrecognized`, and one with no allowed name (white text, a black highlight) gives `color dropped`.
+- **Alignment and indentation** (block marks of paragraphs and headings) become `<block data-align data-indent>` (`start` alignment is the default and writes nothing; indentation is capped at 6). In a panel, quote or list item they are dropped with the warning `block format dropped`.
+- **Macros**: `toc` becomes `<toc data-max-level>`, `children` and `pagetree` become `<children data-depth>` (`all=true` is 3; `pagetree` without a depth is 3), `contentbylabel` becomes `<pages-by-label data-labels data-limit>` (labels from `labels` or from the `cql`; at most 10, more are cut with a warning; no labels drops the block with a warning). They arrive as `extension`, `inlineExtension` or `bodiedExtension`; one inside a paragraph splits it. Inside a table cell, panel, quote or list item they become a short text note with the warning `macro <key> nested`. A `children` or `pagetree` with a root other than the current page warns `macro <key>` and uses the current page.
+- **Expands** (`expand`, `nestedExpand`) become `<details><summary>`, with an empty content allowed. Inside another expand, a panel, quote, list item or a flattened table the old bold title and content are written, with the warning `expand nested`. A rich table or columns inside an expand are flattened (`table nested` / `layout nested`).
+- **Link cards**: `inlineCard` becomes `[Title](card:url)` (the title is `data.name` when Confluence sends it, else empty and the web shows the host), `blockCard` the same alone in its paragraph, `embedCard` `[Title](embed:url)`. A card to an imported Confluence page stays an internal link, a Jira key stays plain text, and a card with another scheme stays text.
 - **Dates** become `[YYYY-MM-DD](date:YYYY-MM-DD)` (the UTC day of the timestamp); **status** becomes `[TEXT](status:color)` (unknown color: `neutral`, with a warning; the characters ``[ ] \ ` * _ < > | ~`` are removed from the label, which is written raw, and it is cut at 50 characters; an empty one is dropped with `status empty`). A date without a readable timestamp is never turned into 1970: it keeps its text if it has one and warns `date invalid`.
 - **Emoji** are built from `attrs.id` (hex code points), then `attrs.text` with its `\uXXXX` escapes decoded, then the Atlassian ids and short names (`atlassian-check_mark` becomes ✅; 130 names are mapped), then the shortName. One that is not mapped keeps its `:shortName:` text with the warning `emoji unmapped`.
 - **Labels** are copied by `import_confluence_page` (v2 `GET /pages/{id}/labels`, then `PUT /import/pages/:id/labels`). Names are lowercased, accents are folded and other characters become `-`; personal (`my`) labels are skipped; the set is always sent, an empty one too, and the PUT replaces the labels of the page: a re-import makes them equal to Confluence's (labels added or removed only in Sophia are overwritten) and otherwise changes nothing. A Sophia without the route (404) only gives the warning `labels not supported by this Sophia`. The summary has a `labels:` line.
@@ -282,10 +326,10 @@ Links: a page of the configured site becomes `/sophia/spaces/<KEY>/pages/<uuid>`
 (warning); a link card to a page of the site uses the title of that Confluence page as its text (one request per page id, cached for the life of the server; a page that is not found is cached too, any other error is a warning `link title unreadable` and not cached; if it cannot be read the old text stays); a Jira `/browse/KEY-1` URL becomes the mapped key as plain text; other http(s) and mailto links stay;
 any other scheme is dropped to text (warning).
 
-Macros: `jira` becomes the mapped key; `toc`, `children`, `pagetree` and `recently-updated` are dropped; any other macro is
+Macros: `jira` becomes the mapped key; `toc`, `children`, `pagetree` and `contentbylabel` become their blocks (above); `recently-updated` is dropped; any other macro is
 dropped (a bodied one keeps its content). Each gives a warning `macro <key>`. Unknown nodes become their text with a warning;
-unknown marks (colour, underline, sub/superscript, inline-comment markers) are ignored. Text is escaped so it can never
-form a mention, a file, HTML or a link. The only HTML produced is the rich table and columns syntax above, built by the converter itself; text can never forge it.
+unknown marks (sub/superscript, inline-comment markers) are ignored. Text is escaped so it can never
+form a mention, a file, HTML or a link. The only HTML produced is the syntax above (tables, columns, figures, blocks, details, macro blocks and inline marks), built by the converter itself; text can never forge it.
 
 Import writes (members, pages, versions, files, comments) only work in spaces created with
 `import_create_space`; any other space answers 403 `IMPORT_SPACE_NOT_IMPORTED`. The `/import/*` routes
