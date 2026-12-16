@@ -34,7 +34,7 @@ describe('ADF inline', () => {
       text([p(t('a', 'strong'), t(' '), t('b', 'em'), t(' '), t('c', 'code'), t(' '), t('d', 'strike'))]),
       '**a** *b* `c` ~~d~~',
     );
-    assert.equal(text([p(t('sub', 'underline'), t(' '), t('red', { type: 'textColor', attrs: { color: '#f00' } }))]), 'sub red');
+    assert.equal(text([p(t('sub', 'underline'), t(' '), t('red', { type: 'textColor', attrs: { color: '#f00' } }))]), '<u>sub</u> <span data-color="red-strong">red</span>');
     assert.equal(text([p(t('ho', 'strong'), t('la', 'strong'))]), '**hola**');
     assert.equal(text([p(t('x '), t(' negrita ', 'strong'), t('y'))]), 'x  **negrita** y');
     assert.equal(text([p(t('a'), { type: 'hardBreak' }, t('b'))]), 'a  \nb');
@@ -162,7 +162,7 @@ describe('ADF media', () => {
     );
     assert.equal(
       text([single({ id: 'file-1' }, { type: 'caption', content: [t('pie')] })]),
-      `![diagram v2.png](attachment:${id})\n\npie`,
+      `<figure>\n\n![diagram v2.png](attachment:${id})\n\npie\n\n</figure>`,
     );
   });
 
@@ -232,9 +232,8 @@ describe('ADF links', () => {
 
   it('other cards and links', () => {
     const url = 'https://www.figma.com/design/abc';
-    const expected = `[${url}](${url})`;
-    assert.equal(text([p(card('inlineCard', url))]), expected);
-    assert.equal(text([card('embedCard', url)]), expected);
+    assert.equal(text([p(card('inlineCard', url))]), `[](card:${url})`);
+    assert.equal(text([card('embedCard', url)]), `[](embed:${url})`);
   });
 });
 
@@ -270,7 +269,7 @@ describe('ADF blocks', () => {
 
   it('panels become > [!X] blockquotes', () => {
     assert.equal(text([{ type: 'panel', attrs: { panelType: 'warning' }, content: [p(t('cuidado'))] }]), '> [!WARNING]\n> cuidado');
-    for (const [type, marker] of [['info', 'INFO'], ['note', 'NOTE'], ['success', 'SUCCESS'], ['error', 'ERROR'], ['custom', 'NOTE'], ['purple', 'NOTE']]) {
+    for (const [type, marker] of [['info', 'INFO'], ['note', 'NOTE'], ['success', 'SUCCESS'], ['error', 'ERROR'], ['purple', 'NOTE']]) {
       assert.match(text([{ type: 'panel', attrs: { panelType: type }, content: [p(t('x'))] }]), new RegExp(`^> \\[!${marker}\\]\\n> x$`));
     }
     assert.equal(
@@ -279,9 +278,9 @@ describe('ADF blocks', () => {
     );
   });
 
-  it('expand shows its title in bold and then the content', () => {
-    assert.equal(text([{ type: 'expand', attrs: { title: 'Detalle' }, content: [p(t('texto'))] }]), '**Detalle**\n\ntexto');
-    assert.equal(text([{ type: 'nestedExpand', attrs: { title: 'T' }, content: [p(t('x'))] }]), '**T**\n\nx');
+  it('expand becomes details with its title as summary', () => {
+    assert.equal(text([{ type: 'expand', attrs: { title: 'Detalle' }, content: [p(t('texto'))] }]), '<details>\n<summary>Detalle</summary>\n\ntexto\n\n</details>');
+    assert.equal(text([{ type: 'nestedExpand', attrs: { title: 'T' }, content: [p(t('x'))] }]), '<details>\n<summary>T</summary>\n\nx\n\n</details>');
   });
 
   it('layouts become columns with their content in order', () => {
@@ -323,16 +322,15 @@ describe('ADF macros and unknown nodes', () => {
     assert.deepEqual(result.warnings, []);
   });
 
-  it('toc, children and unknown macros are dropped with a warning; a bodied one keeps its content', () => {
+  it('recently-updated and unknown macros are dropped with a warning; a bodied one keeps its content', () => {
     const result = md([
-      { type: 'extension', attrs: { extensionKey: 'toc' } },
-      { type: 'extension', attrs: { extensionKey: 'children' } },
+      { type: 'extension', attrs: { extensionKey: 'recently-updated' } },
       { type: 'extension', attrs: { extensionKey: 'weird-macro' } },
       { type: 'bodiedExtension', attrs: { extensionKey: 'details' }, content: [p(t('dentro'))] },
-      { type: 'bodiedExtension', attrs: { extensionKey: 'pagetree' }, content: [p(t('no'))] },
+      { type: 'bodiedExtension', attrs: { extensionKey: 'recently-updated' }, content: [p(t('no'))] },
     ]);
     assert.equal(result.markdown, 'dentro');
-    assert.deepEqual(result.warnings, ['macro toc', 'macro children', 'macro weird-macro', 'macro details', 'macro pagetree']);
+    assert.deepEqual(result.warnings, ['macro recently-updated', 'macro weird-macro', 'macro details', 'macro recently-updated']);
   });
 
   it('unknown nodes become their text and a warning; unknown marks are ignored', () => {
