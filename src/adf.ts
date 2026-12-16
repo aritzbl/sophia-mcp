@@ -278,6 +278,8 @@ class Renderer {
   /** How many rich-table cells / columns blocks we are inside: the grammar does not nest them. */
   private cellDepth = 0;
   private columnsDepth = 0;
+  /** The containers that prefix every line (blockquote, panel, list item) we are inside: rich blocks cannot live there. */
+  private containers: string[] = [];
 
   constructor(
     private readonly ctx: AdfContext,
@@ -428,7 +430,7 @@ class Renderer {
         return `${fence}${language}\n${code}\n${fence}`;
       }
       case 'blockquote': {
-        const inner = this.blocks(content);
+        const inner = this.inContainer('blockquote', () => this.blocks(content));
         return inner ? quote(inner) : '';
       }
       case 'rule':
@@ -437,7 +439,7 @@ class Renderer {
         return this.table(node);
       case 'panel': {
         const marker = PANELS[String(attrs.panelType ?? 'info')] ?? 'NOTE';
-        const inner = this.blocks(content);
+        const inner = this.inContainer('panel', () => this.blocks(content));
         return quote(`[!${marker}]${inner ? `\n${inner}` : ''}`);
       }
       case 'expand':
@@ -481,12 +483,21 @@ class Renderer {
     }
   }
 
+  private inContainer<T>(name: string, render: () => T): T {
+    this.containers.push(name);
+    try {
+      return render();
+    } finally {
+      this.containers.pop();
+    }
+  }
+
   private list(node: AdfNode, ordered: boolean): string {
     const start = Number(node.attrs?.order) || 1;
     const lines: string[] = [];
     (node.content ?? []).forEach((item, index) => {
       const marker = ordered ? `${start + index}. ` : '- ';
-      const body = this.blocks(item.content, true);
+      const body = this.inContainer('list item', () => this.blocks(item.content, true));
       if (!body) {
         lines.push(marker.trimEnd());
         return;
@@ -516,8 +527,9 @@ class Renderer {
     const columns = (node.content ?? []).filter((child) => child && typeof child === 'object');
     if (columns.length === 0) return '';
     const stack = (list: AdfNode[]) => list.map((column) => this.blocks(column.content)).filter(Boolean).join('\n\n');
-    if (this.columnsDepth > 0 || this.cellDepth > 0) {
-      this.warn(`layout nested: ${this.cellDepth > 0 ? 'inside a table cell' : 'inside another layout'}, columns stacked`);
+    if (this.columnsDepth > 0 || this.cellDepth > 0 || this.containers.length > 0) {
+      const where = this.cellDepth > 0 ? 'a table cell' : this.containers.length > 0 ? `a ${this.containers[this.containers.length - 1]}` : 'another layout';
+      this.warn(`layout nested: inside ${where}, columns stacked`);
       return stack(columns);
     }
     if (columns.length === 1) return stack(columns);
@@ -551,7 +563,10 @@ class Renderer {
   }
 
   private table(node: AdfNode): string {
-    const rows = (node.content ?? []).filter((row) => row && typeof row === 'object');
+    const all = (node.content ?? []).filter((row) => row && typeof row === 'object');
+    // A row with no cells is not valid in the rich grammar (and means nothing in GFM): dropped.
+    const rows = all.filter((row) => (row.content ?? []).some((cell) => cell && typeof cell === 'object'));
+    if (rows.length < all.length) this.warn(`table empty row dropped: ${all.length - rows.length}`);
     if (rows.length === 0) return '';
     const grid = placeCells(rows);
 
@@ -565,11 +580,12 @@ class Renderer {
     }
 
     const backgrounds = new Map<AdfNode, string>();
+    const colorWarnings: string[] = [];
     for (const placed of grid.cells) {
       const raw = placed.cell.attrs?.background;
       const result = paletteOf(raw);
-      if (result.unrecognized) this.warn(`color unrecognized: ${String(raw).slice(0, 60)}`);
-      else if (result.approximated) this.warn(`color approximated: ${String(raw).slice(0, 60)} -> ${result.name}`);
+      if (result.unrecognized) colorWarnings.push(`color unrecognized: ${String(raw).slice(0, 60)}`);
+      else if (result.approximated) colorWarnings.push(`color approximated: ${String(raw).slice(0, 60)} -> ${result.name}`);
       if (result.name) backgrounds.set(placed.cell, result.name);
     }
     const widths = columnWidths(grid);
@@ -591,6 +607,12 @@ class Renderer {
       grid.cells.every((placed) => placed.row === 0 || placed.cell.type !== 'tableHeader') &&
       grid.cells.every((placed) => isOneLine(placed.cell));
     if (plain) return this.gfmTable(rows);
+    if (this.containers.length > 0) {
+      // A `> ` or indent prefix would break the line-start rule of the tags.
+      this.warn(`table nested: inside a ${this.containers[this.containers.length - 1]}, flattened`);
+      return this.gfmTable(rows);
+    }
+    for (const warning of colorWarnings) this.warn(warning);
 
     const attributes = [
       widths ? `data-widths="${widths.join(',')}"` : '',
@@ -734,12 +756,8 @@ class Renderer {
         if (!emoji.literal) this.warn(`emoji unmapped: ${(emoji.text || String(attrs.id ?? 'unknown')).slice(0, 40)}`);
         return emoji.literal ? emoji.text : escapeText(emoji.text);
       }
-      case 'date': {
-        // The UTC date of the timestamp, as a chip (§1.3).
-        const ms = Number(attrs.timestamp);
-        const day = Number.isFinite(ms) && Math.abs(ms) < 8.64e15 ? new Date(ms).toISOString().slice(0, 10) : '';
-        return /^\d{4}-\d{2}-\d{2}$/.test(day) ? `[${day}](date:${day})` : '';
-      }
+      case 'date':
+        return this.date(attrs);
       case 'status':
         return this.status(attrs);
       case 'inlineCard':
@@ -767,16 +785,30 @@ class Renderer {
     }
   }
 
-  /** A status lozenge (§1.4): the label loses `]` (and the other characters that break a link text) and is cut at 50. */
+  /** A date chip (§1.3): the UTC day of the timestamp. A missing or unreadable timestamp never becomes 1970. */
+  private date(attrs: Record<string, unknown>): string {
+    const raw = attrs.timestamp;
+    const ms = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(raw) ? Number(raw) : Number.NaN;
+    const day = Number.isFinite(ms) && Math.abs(ms) < 8.64e15 ? new Date(ms).toISOString().slice(0, 10) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return `[${day}](date:${day})`;
+    this.warn(`date invalid: ${String(raw ?? 'no timestamp').slice(0, 40)}`);
+    const text = typeof attrs.text === 'string' ? attrs.text.trim() : '';
+    return text ? escapeText(text) : '';
+  }
+
+  /** A status chip (§1.4, A2): the label is plain text, so what could be markup is removed, not escaped, then it is cut at 50. */
   private status(attrs: Record<string, unknown>): string {
-    const label = Array.from(String(attrs.text ?? '').replace(/[[\]\\`]/g, '').replace(/\s+/g, ' ').trim())
+    const label = Array.from(String(attrs.text ?? '').replace(/[[\]\\`*_<>|~]/g, '').replace(/\s+/g, ' ').trim())
       .slice(0, STATUS_LABEL_MAX)
       .join('')
       .trim();
-    if (!label) return '';
+    if (!label) {
+      this.warn('status empty');
+      return '';
+    }
     const color = String(attrs.color ?? '').toLowerCase();
     if (color && !STATUS_COLORS.has(color)) this.warn(`status color unknown: ${color.slice(0, 20)} (neutral)`);
-    return `[${escapeText(label)}](status:${STATUS_COLORS.has(color) ? color : 'neutral'})`;
+    return `[${label}](status:${STATUS_COLORS.has(color) ? color : 'neutral'})`;
   }
 
   private mention(attrs: Record<string, unknown>): string {

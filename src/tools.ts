@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { uploadLocalFile } from './attachments.js';
 import type { CoverPolicy } from './cover.js';
+import { SophiaApiError } from './client.js';
 import type { SophiaConfig } from './client.js';
 import {
   limitSchema,
@@ -138,8 +139,10 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
           sophia.page(input.page_id),
           input.version ? sophia.version(input.page_id, input.version) : Promise.resolve(null),
           input.history ? sophia.versions(input.page_id) : Promise.resolve(null),
-          // An API that predates labels (or refuses them) must not break reading the page.
-          sophia.pageLabels(input.page_id).catch(() => null),
+          // Reading the labels never breaks reading the page: an API that predates them (404) shows nothing, any other error is shown.
+          sophia.pageLabels(input.page_id).catch((error: unknown) =>
+            error instanceof SophiaApiError && error.status === 404 ? null : ({ unavailable: error instanceof SophiaApiError ? String(error.status) : 'error' } as const),
+          ),
         ]);
         const body = old ? old.body : page.body;
         const end = Math.min(body.length, input.offset + input.max_chars);
@@ -154,7 +157,8 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
           `Link inside bodies: ${pagePath(page.space.key, page.id)}`,
           `Path: ${[...page.breadcrumbs.map((b) => b.title), page.title].join(' > ')}`,
         ];
-        if (labels) lines.push(`Labels: ${labels.length > 0 ? labels.join(', ') : 'none'}`);
+        if (Array.isArray(labels)) lines.push(`Labels: ${labels.length > 0 ? labels.join(', ') : 'none'}`);
+        else if (labels) lines.push(`Labels: unavailable (${labels.unavailable})`);
         if (versions) lines.push('', `History (${versions.length}):`, ...versions.map(versionLine));
         lines.push('');
         if (body.length === 0) {

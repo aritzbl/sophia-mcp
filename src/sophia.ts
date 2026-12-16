@@ -225,8 +225,7 @@ export class Sophia {
 
   /** Replaces the whole label set of a page (editor role). Answers the saved set. */
   async setPageLabels(pageId: string, labels: string[]): Promise<string[]> {
-    const saved = labelNamesOf(await this.api.put<unknown>(`/pages/${enc(pageId)}/labels`, { labels }));
-    return saved.length > 0 || labels.length === 0 ? saved : labels;
+    return labelNamesOf(await this.api.put<unknown>(`/pages/${enc(pageId)}/labels`, { labels }));
   }
 
   comments(pageId: string) {

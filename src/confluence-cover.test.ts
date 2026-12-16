@@ -360,17 +360,21 @@ describe('Confluence title emoji, cover, space logo and link titles (fake Conflu
     assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: ['how-to', 'revision_2024'] }, { labels: ['how-to', 'revision_2024'] }]);
   });
 
-  it('a page without labels sends nothing; an unreadable list is a warning', async () => {
+  it('a page without labels still sends the empty set, so labels removed in Confluence are cleared; an unreadable list is a warning', async () => {
     labelRows = [];
     const none = await importPage('100');
-    assert.match(none.text, /^labels: none$/m);
-    assert.equal(labelCalls().length, 0);
+    assert.match(none.text, /^labels: none \(cleared\)$/m);
+    assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: [] }]);
+    sophia.reset();
+    labelRows = [{ id: '2', name: 'mine', prefix: 'my' }];
+    await importPage('100');
+    assert.deepEqual(labelCalls().map((c) => c.body), [{ labels: [] }], 'only personal labels: empty set');
     sophia.reset();
     const denied = await importPage('200');
     assert.equal(denied.isError, false, denied.text);
     assert.match(denied.text, /labels: failed \(could not read them/);
     assert.match(denied.text, /labels unreadable: HTTP 403/);
-    assert.equal(labelCalls().length, 0);
+    assert.equal(labelCalls().length, 0, 'nothing is sent when Confluence cannot be read');
   });
 
   it('an older Sophia without the label route (404) is a warning and the import still succeeds', async () => {

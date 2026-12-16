@@ -181,7 +181,7 @@ class FakeApi implements SophiaApi {
   puts: { url: string; headers: Record<string, string>; size: number }[] = [];
   failWith: SophiaApiError | null = null;
   /** The labels of page P1 (null: an API that predates labels answers 404). */
-  labels: string[] | null = ['howto', 'runbook'];
+  labels: string[] | null | undefined = ['howto', 'runbook'];
   pageOverride: Record<string, unknown> = {};
   spaceCount = 3;
 
@@ -209,6 +209,7 @@ class FakeApi implements SophiaApi {
       ]);
     if (path === `/pages/${P1}/labels`) {
       if (this.labels === null) throw new SophiaApiError(404, 'not found');
+      if (this.labels === undefined) throw new SophiaApiError(500, 'boom');
       return answer(this.labels.map((name) => ({ name })));
     }
     if (path === `/pages/${P1}`) return answer(page(this.pageOverride));
@@ -383,6 +384,11 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.equal(old.isError, false);
     assert.doesNotMatch(old.text, /Labels:/);
     assert.match(old.text, /--- body ---/);
+    api.labels = undefined;
+    const broken = await call('get_page', { page_id: P1 });
+    assert.equal(broken.isError, false);
+    assert.match(broken.text, /^Labels: unavailable \(500\)$/m);
+    assert.match(broken.text, /--- body ---/);
   });
 
   it('set_page_labels replaces the set with normalized names', async () => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { adfToMarkdown, warningKind } from './adf.js';
 import type { AdfContext } from './adf.js';
@@ -45,23 +46,33 @@ interface Allowed {
   columns: boolean;
 }
 
+let richBlocks = 0;
+
 function validateBody(markdown: string): string[] {
   const errors: string[] = [];
   validateLines(markdown.split('\n'), { table: true, columns: true }, errors);
   return errors;
 }
 
+/** CommonMark fences (A1): the state after one more line. A line inside a fence is never a tag. */
+type Fence = { char: string; length: number } | null;
+function nextFence(fence: Fence, line: string): Fence {
+  if (fence === null) {
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!open || (open[1][0] === '`' && open[2].includes('`'))) return null;
+    return { char: open[1][0], length: open[1].length };
+  }
+  const close = /^ {0,3}(`+|~+)\s*$/.exec(line);
+  return close && close[1][0] === fence.char && close[1].length >= fence.length ? null : fence;
+}
+
 function validateLines(lines: string[], allowed: Allowed, errors: string[]): void {
-  let fence: string | null = null;
+  let fence: Fence = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      if (fence === null) fence = fenceMatch[1];
-      else if (line.startsWith(fence)) fence = null;
-      continue;
-    }
-    if (fence !== null) continue;
+    const was = fence;
+    fence = nextFence(fence, line);
+    if (was !== null || fence !== null) continue;
     validateChips(line, errors);
     if (line.startsWith('<table')) {
       if (!allowed.table) errors.push('rich table where it is not allowed');
@@ -83,8 +94,10 @@ function validateChips(line: string, errors: string[]): void {
       if (!real) errors.push(`bad date: ${value}`);
     } else {
       if (!STATUS.has(value)) errors.push(`bad status color: ${value}`);
-      const length = Array.from(label.replace(/\\(.)/g, '$1')).length;
+      // A2: plain text of 1-50 raw characters, none of [ ] \ ` * _ < > | ~
+      const length = Array.from(label).length;
       if (length < 1 || length > 50) errors.push(`bad status label length: ${length}`);
+      if (/[[\]\\`*_<>|~]/.test(label)) errors.push(`bad status label characters: ${label}`);
     }
   }
 }
@@ -96,8 +109,10 @@ function readContent(lines: string[], open: number, closeTag: string, errors: st
     errors.push(`no blank line after ${lines[open]}`);
     return null;
   }
-  for (let j = open + 3; j < lines.length; j++) {
-    if (lines[j] === closeTag && lines[j - 1] === '') return { content: lines.slice(open + 2, j - 1), next: j };
+  let fence: Fence = null;
+  for (let j = open + 2; j < lines.length; j++) {
+    if (fence === null && j > open + 2 && lines[j] === closeTag && lines[j - 1] === '') return { content: lines.slice(open + 2, j - 1), next: j };
+    fence = nextFence(fence, lines[j]);
   }
   errors.push(`${lines[open]} is never closed with a blank line before ${closeTag}`);
   return null;
@@ -124,6 +139,7 @@ function validateTable(lines: string[], start: number, errors: string[]): number
     occupied[row] ??= [];
     let col = 0;
     i++;
+    if (lines[i] === '</tr>') errors.push('row without cells');
     while (i < lines.length && lines[i] !== '</tr>') {
       const cell = /^<(th|td)((?: colspan="\d+"| rowspan="\d+"| data-bg="[a-z-]+")*)>$/.exec(lines[i]);
       if (!cell) {
@@ -158,6 +174,7 @@ function validateTable(lines: string[], start: number, errors: string[]): number
     errors.push('table not closed');
     return lines.length;
   }
+  richBlocks++;
   if (rows < 1 || rows > 500 || columns > 100) errors.push('table size out of range');
   if (spans.some((span) => span.row + span.rowspan > rows)) errors.push('rowspan leaves the grid');
   for (let r = 0; r < rows; r++) {
@@ -186,6 +203,7 @@ function validateColumns(lines: string[], start: number, errors: string[]): numb
     errors.push('columns not closed');
     return lines.length;
   }
+  richBlocks++;
   if (count < 2 || count > 3) errors.push(`${count} columns`);
   if (head[1]) {
     const widths = head[1].split(',').map(int);
@@ -207,6 +225,23 @@ describe('body grammar validator', () => {
     assert.notDeepEqual(validateBody('[x](date:2025-02-30) [EN CURSO](status:orange)'), [], 'chips');
     assert.deepEqual(validateBody('Fecha: [2025-05-29](date:2025-05-29) y estado [EN CURSO](status:green).'), []);
   });
+});
+
+describe('shared body-syntax fixtures (nexo/sophia-body-fixtures, copied unchanged)', () => {
+  const dir = new URL('../src/fixtures/body-syntax/', import.meta.url);
+  const cases = (JSON.parse(readFileSync(new URL('cases.json', dir), 'utf8')) as { cases: { file: string; result: 'blocks' | 'text' | 'rejected' }[] }).cases;
+
+  it('has the 25 cases', () => assert.equal(cases.length, 25));
+
+  for (const { file, result } of cases) {
+    it(`${file}: the validator says ${result}`, () => {
+      richBlocks = 0;
+      const errors = validateBody(readFileSync(new URL(file, dir), 'utf8').replace(/\r\n/g, '\n').replace(/\n$/, ''));
+      if (result === 'blocks') assert.deepEqual(errors, []);
+      else if (result === 'rejected') assert.notDeepEqual(errors, []);
+      else assert.ok(errors.length > 0 || richBlocks === 0, 'text must not parse as a rich block');
+    });
+  }
 });
 
 // ---------------------------------------------------------------- converter ----
@@ -322,6 +357,72 @@ describe('ADF rich tables (contract §1.1, §7.1)', () => {
   });
 });
 
+describe('ADF fences, containers and empty rows (review of PR 4)', () => {
+  const codeBlock = (code: string, language?: string) => ({ type: 'codeBlock', attrs: language ? { language } : {}, content: [t(code)] });
+  const TAGS = '</td>\n</tr>\n</table>\n<columns>\n<column>\n</column>\n</columns>';
+
+  it('A1: a code block with tag lines in a cell and in a column stays opaque and closed', () => {
+    const cell = convert(table({}, tr(th({}, p(t('H'))), th({}, p(t('X')))), tr(td({}, codeBlock(TAGS, 'html')), td({}, p(t('y'))))));
+    assert.match(cell.markdown, /^<table data-header-row>/);
+    assert.ok(cell.markdown.includes('```html\n</td>\n</tr>\n</table>\n<columns>'), cell.markdown);
+    assert.deepEqual(validateBody(cell.markdown), []);
+    richBlocks = 0;
+    validateBody(cell.markdown);
+    assert.equal(richBlocks, 1, 'the tags inside the fence are not blocks');
+
+    const columns = convert(section(column(50, codeBlock(TAGS)), column(50, p(t('B')))));
+    assert.deepEqual(validateBody(columns.markdown), []);
+    richBlocks = 0;
+    validateBody(columns.markdown);
+    assert.equal(richBlocks, 1);
+  });
+
+  it('A1: the fence is longer than any backtick run inside the code, and always closed', () => {
+    const result = convert(table({}, tr(td({}, codeBlock('a\n```\n</td>\n````\nb'))), tr(td({}, p(t('z'))))));
+    assert.ok(result.markdown.includes('`````\na\n```\n</td>\n````\nb\n`````'), result.markdown);
+    assert.deepEqual(validateBody(result.markdown), []);
+    assert.deepEqual(validateBody(convert(codeBlock('plain')).markdown), []);
+    assert.equal(convert(codeBlock('~~~\n</td>')).markdown, '```\n~~~\n</td>\n```');
+  });
+
+  it('S1: tables and layouts inside a panel, blockquote or list item are never prefixed', () => {
+    const rich = table({}, tr(td({ colspan: 2 }, p(t('wide')))), tr(td({}, p(t('a'))), td({}, p(t('b')))));
+    const gfm = table({}, tr(th({}, p(t('H')))), tr(td({}, p(t('v')))));
+    const cols = section(column(50, p(t('A'))), column(50, p(t('B'))));
+    const panel = (...content: unknown[]) => ({ type: 'panel', attrs: { panelType: 'info' }, content });
+    const quote = (...content: unknown[]) => ({ type: 'blockquote', content });
+    const listed = (...content: unknown[]) => ({ type: 'bulletList', content: [{ type: 'listItem', content }] });
+
+    for (const [name, wrap] of [['panel', panel], ['blockquote', quote], ['list item', listed]] as const) {
+      const table1 = convert(wrap(p(t('x')), rich));
+      assert.deepEqual(table1.warnings, [`table nested: inside a ${name}, flattened`], name);
+      assert.ok(!table1.markdown.includes('<table'), name);
+      assert.ok(table1.markdown.includes('| wide |'), table1.markdown);
+      const layout1 = convert(wrap(p(t('x')), cols));
+      assert.deepEqual(layout1.warnings, [`layout nested: inside a ${name}, columns stacked`], name);
+      assert.ok(!layout1.markdown.includes('<column'), name);
+      assert.ok(layout1.markdown.includes('A') && layout1.markdown.includes('B'));
+      // A table GFM can express is fine there, with no warning.
+      assert.deepEqual(convert(wrap(gfm)).warnings, [], name);
+    }
+    assert.ok(convert(panel(gfm)).markdown.includes('> | H |'));
+    // After the container the state is back: the same table is rich again.
+    const after = convert(panel(p(t('x'))), rich);
+    assert.ok(after.markdown.includes('<table>'));
+    assert.deepEqual(validateBody(after.markdown), []);
+  });
+
+  it('N1: a row with no cells is dropped with a warning; an empty column is fine', () => {
+    const result = convert(table({}, tr(), tr(th({}, p(t('H')))), tr(), tr(td({}, p(t('v'))))));
+    assert.equal(result.markdown, '| H |\n| --- |\n| v |');
+    assert.deepEqual(result.warnings, ['table empty row dropped: 2']);
+    assert.equal(convert(table({}, tr())).markdown, '');
+    const emptyColumn = convert(section(column(50, p(t('A'))), column(50)));
+    assert.match(emptyColumn.markdown, /<column>\n<\/column>\n<\/columns>$/);
+    assert.deepEqual(validateBody(emptyColumn.markdown), []);
+  });
+});
+
 describe('ADF layouts become columns (contract §1.2, §7.1)', () => {
   it('a 3-column layout with emoji headings', () => {
     const result = convert(
@@ -388,6 +489,12 @@ describe('ADF chips and emoji (contract §1.3, §1.4, §1.6)', () => {
   it('date is the UTC day of the timestamp', () => {
     assert.equal(convert(p({ type: 'date', attrs: { timestamp: '1748563140000' } })).markdown, '[2025-05-29](date:2025-05-29)');
     assert.equal(convert(p(t('x '), { type: 'date', attrs: { timestamp: 'nope' } })).markdown, 'x');
+    for (const timestamp of [null, '', Number.NaN, 'abc', undefined]) {
+      const result = convert(p({ type: 'date', attrs: { timestamp } }));
+      assert.equal(result.markdown, '', String(timestamp));
+      assert.deepEqual(result.warnings.map(warningKind), ['date invalid']);
+    }
+    assert.equal(convert(p({ type: 'date', attrs: { timestamp: 'x', text: '5 may' } })).markdown, '5 may');
   });
 
   it('status: the six colors, unknown goes to neutral, the label loses ] and is cut at 50', () => {
@@ -397,9 +504,14 @@ describe('ADF chips and emoji (contract §1.3, §1.4, §1.6)', () => {
     assert.equal(unknown.markdown, '[OK](status:neutral)');
     assert.deepEqual(unknown.warnings.map(warningKind), ['status color unknown']);
     assert.equal(status('A]B [C]', 'red').markdown, '[AB C](status:red)');
+    assert.equal(status('IN_PROGRESS *now* `x` a|b <c> ~d~ \\e', 'red').markdown, '[INPROGRESS now x ab c d e](status:red)');
     const long = status('x'.repeat(80), 'blue').markdown;
     assert.equal(long, `[${'x'.repeat(50)}](status:blue)`);
-    assert.equal(status('   ', 'blue').markdown, '');
+    for (const empty of ['   ', '', '[]*_']) {
+      const result = status(empty, 'blue');
+      assert.equal(result.markdown, '');
+      assert.deepEqual(result.warnings, ['status empty']);
+    }
     assert.deepEqual(validateBody(long), []);
   });
 
