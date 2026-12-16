@@ -2148,11 +2148,14 @@
           ]
         }
       ],
-      "note": "amendment A1: a closing tag inside a fenced code block does not close the details",
+      "note": "amendment A1: a closing tag inside a fenced code block does not close the details; code text stays in the plain text",
       "plainTextExcludes": [
-        "<details",
-        "<summary",
-        "</details>"
+        "<details>"
+      ],
+      "plainTextIncludes": [
+        "Con código",
+        "Después",
+        "<summary>x</summary>"
       ]
     },
     {
