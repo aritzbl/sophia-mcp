@@ -971,7 +971,10 @@ async function applyArchive(
   client: ConfluenceClient,
   args: { pageId: string; last: ImportVersion; accountId: string | undefined; failures: string[] },
 ): Promise<string> {
-  const { displayName } = args.accountId ? await client.user(args.accountId) : { displayName: null };
+  // The name is only for the summary line: a Confluence failure here must not fail an import that is already in.
+  const displayName = args.accountId
+    ? await client.user(args.accountId).then((user) => user.displayName, () => null)
+    : null;
   const who = displayName ?? args.last.authorUserId;
   try {
     const { changed } = await sophia.importArchive(args.pageId, args.last.authorUserId, args.last.authoredAt);
