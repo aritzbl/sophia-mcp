@@ -159,7 +159,7 @@ const HIGHLIGHT_EXACT: Readonly<Record<string, string>> = {
   '#f8e6a0': 'yellow-light', '#fffae6': 'yellow-light', '#fff0b3': 'yellow-light', '#fff7d6': 'yellow-light',
   '#fedec8': 'orange-light', '#ffe2bd': 'orange-light', '#fff3e0': 'orange-light',
   '#ffd5d2': 'red-light', '#ffebe6': 'red-light', '#ffbdad': 'red-light', '#fdd0ec': 'red-light', '#ffd8f0': 'red-light',
-  '#dcd8fd': 'purple-light', '#eae6ff': 'purple-light', '#c0b6f2': 'purple-light', '#f3f0ff': 'purple-light',
+  '#dfd8fd': 'purple-light', '#eae6ff': 'purple-light', '#c0b6f2': 'purple-light', '#f3f0ff': 'purple-light',
 };
 
 const HUE_WORDS: ReadonlyArray<[RegExp, string]> = [

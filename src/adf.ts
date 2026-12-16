@@ -312,10 +312,6 @@ function blockFormat(node: AdfNode): { align?: 'center' | 'end'; indent?: number
 }
 
 /** The emoji of a custom panel from its hex id or its short name. */
-function emojiFromAttrs(_text: string, name: string, id: string): string | undefined {
-  return (id ? emojiFromHex(id) : undefined) ?? (name ? atlassianEmoji(name) : undefined);
-}
-
 /** The labels of a CQL such as `label = "a" and label in ("b", "c")`. */
 function labelsOfCql(cql: string | undefined): string | undefined {
   if (!cql) return undefined;
@@ -325,6 +321,16 @@ function labelsOfCql(cql: string | undefined): string | undefined {
   }
   return names.length > 0 ? names.join(',') : undefined;
 }
+
+/** One emoji grapheme (B18): simple, with VS16, a ZWJ sequence, a flag (two regional indicators) or a skin tone. A digit, a keycap or a lone regional indicator is not one. */
+function isOneEmoji(text: string): boolean {
+  const segments = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text));
+  if (segments.length !== 1) return false;
+  if (/^\p{Regional_Indicator}{2}$/u.test(text)) return true;
+  return /\p{Extended_Pictographic}/u.test(text) && !/[\u20e3]/.test(text);
+}
+
+const NO_FILL = /^(transparent|none|initial|inherit|unset)$|^rgba?\(.*,\s*0(\.0+)?\s*\)$/;
 
 const macroKeyOf = (node: AdfNode): string => String(node.attrs?.extensionKey ?? node.attrs?.extensionType ?? '');
 
@@ -351,6 +357,8 @@ class Renderer {
   /** How many `<details>` blocks and flattened GFM tables we are inside. */
   private detailsDepth = 0;
   private gfmDepth = 0;
+  /** Inside the caption of a figure: no images and no cards. */
+  private captionDepth = 0;
   /** The containers that prefix every line (blockquote, panel, list item) we are inside: rich blocks cannot live there. */
   private containers: string[] = [];
 
@@ -434,7 +442,10 @@ class Renderer {
   card(attrs: Record<string, unknown>, scheme: 'card' | 'embed' = 'card'): string {
     const data = attrs.data as { url?: unknown; name?: unknown } | undefined;
     const raw = typeof attrs.url === 'string' ? attrs.url : typeof data?.url === 'string' ? data.url : '';
-    if (!raw) return '';
+    if (!raw) {
+      this.warn('card: no url, dropped');
+      return '';
+    }
     const target = this.link(raw);
     if (target.kind === 'none') return escapeText(raw);
     if (target.kind === 'jira') return escapeText(target.mapped);
@@ -445,6 +456,8 @@ class Renderer {
     }
     if (!/^https?:\/\//i.test(target.href)) return `[${escapeText(raw)}](${hrefOf(target.href)})`;
     const name = typeof data?.name === 'string' ? data.name : typeof attrs.title === 'string' ? attrs.title : '';
+    // A caption is inline Markdown with no card: a plain link, so it never turns into a block card.
+    if (this.captionDepth > 0) return `[${escapeText(tokenLabel(name) || raw)}](${hrefOf(target.href)})`;
     return `[${escapeText(tokenLabel(name))}](${scheme}:${hrefOf(target.href)})`;
   }
 
@@ -530,7 +543,7 @@ class Renderer {
         return content.map((child) => this.block(child)).filter(Boolean).join('\n');
       case 'media':
       case 'mediaInline':
-        return this.media(attrs);
+        return this.linkedMedia(node);
       case 'taskList':
         return this.tasks(node).join('\n');
       case 'decisionList':
@@ -603,25 +616,34 @@ class Renderer {
     return parts.join('\n\n');
   }
 
-  /** `> [!PANEL bg=<palette> icon=<emoji>]` of a custom panel (§1.7). */
+  /** `> [!PANEL bg=<palette> icon=<emoji>]` of a custom panel (§1.7). Never falls back to a note: a bare `[!PANEL]` when there is neither color nor icon. */
   private customPanel(attrs: Record<string, unknown>): string {
     const raw = attrs.panelColor;
-    const color = paletteOf(raw);
-    if (color.unrecognized) this.warn(`color unrecognized: ${String(raw).slice(0, 60)}`);
-    else if (color.approximated) this.warn(`color approximated: ${String(raw).slice(0, 60)} -> ${color.name}`);
+    const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    let bg: string | undefined;
+    if (text && !NO_FILL.test(text)) {
+      const color = paletteOf(raw);
+      if (color.unrecognized) {
+        this.warn(`color unrecognized: ${String(raw).slice(0, 60)}`);
+        const hue = /--ds-[a-z-]*?(gray|grey|blue|teal|green|lime|yellow|orange|red|magenta|purple)/.exec(text)?.[1];
+        const hues: Record<string, string> = { grey: 'gray', lime: 'green', magenta: 'red' };
+        if (hue) bg = `${hues[hue] ?? hue}-light`;
+      } else if (color.name) {
+        if (color.approximated) this.warn(`color approximated: ${String(raw).slice(0, 60)} -> ${color.name}`);
+        bg = color.name;
+      } else {
+        bg = 'white';
+      }
+    }
     const iconText = typeof attrs.panelIconText === 'string' ? attrs.panelIconText.trim() : '';
     const iconName = typeof attrs.panelIcon === 'string' ? attrs.panelIcon.trim() : '';
+    const iconId = typeof attrs.panelIconId === 'string' ? attrs.panelIconId.trim() : '';
     let icon: string | undefined;
-    const segments = iconText ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(iconText)) : [];
-    if (segments.length === 1 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(iconText)) icon = iconText;
-    else {
-      const iconId = typeof attrs.panelIconId === 'string' ? attrs.panelIconId : '';
-      const mapped = emojiFromAttrs(iconText, iconName, iconId);
-      if (mapped) icon = mapped;
-      else if (iconText || iconName || iconId) this.warn(`panel icon unmapped: ${(iconText || iconName || iconId).slice(0, 40)}`);
-    }
-    const parts = [color.name ? `bg=${color.name}` : '', icon ? `icon=${icon}` : ''].filter(Boolean);
-    return parts.length > 0 ? `[!PANEL ${parts.join(' ')}]` : '[!NOTE]';
+    const candidates = [iconText, iconId ? emojiFromHex(iconId) : undefined, iconName ? atlassianEmoji(iconName) : undefined];
+    icon = candidates.find((candidate): candidate is string => !!candidate && isOneEmoji(candidate));
+    if (!icon && (iconText || iconName || iconId)) this.warn(`panel icon unmapped: ${(iconText || iconName || iconId).slice(0, 40)}`);
+    const parts = [bg ? `bg=${bg}` : '', icon ? `icon=${icon}` : ''].filter(Boolean);
+    return parts.length > 0 ? `[!PANEL ${parts.join(' ')}]` : '[!PANEL]';
   }
 
   /** expand / nestedExpand → `<details>` (§1.5); where that cannot go, the old flattening (bold title, then the content). */
@@ -646,7 +668,9 @@ class Renderer {
     } finally {
       this.detailsDepth--;
     }
-    const summary = Array.from(title.replace(/[<>\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, SUMMARY_MAX).join('').trim();
+    const chars = Array.from(title.replace(/[<>\r\n]+/g, ' ').replace(/\s+/g, ' ').trim());
+    if (chars.length > SUMMARY_MAX) this.warn(`expand title cut: ${chars.length} characters to ${SUMMARY_MAX}`);
+    const summary = chars.slice(0, SUMMARY_MAX).join('').trim();
     if (!body) return `<details>\n<summary>${summary}</summary>\n</details>`;
     return `<details>\n<summary>${summary}</summary>\n\n${body}\n\n</details>`;
   }
@@ -657,8 +681,22 @@ class Renderer {
     const medias = children.filter((child) => child.type === 'media');
     const caption = children.find((child) => child.type === 'caption');
     if (medias.length !== 1) return this.blocks(children);
-    const image = this.block(medias[0]);
-    const captionText = caption ? this.block(caption).replace(/\s*\n\s*/g, ' ').trim() : '';
+    const image = this.media(medias[0].attrs ?? {});
+    let captionText = '';
+    if (caption) {
+      this.captionDepth++;
+      try {
+        captionText = this.block(caption).replace(/\s*\n\s*/g, ' ').trim();
+      } finally {
+        this.captionDepth--;
+      }
+    }
+    const href = this.mediaHref(medias[0]);
+    const linked = (): string => {
+      if (!href || !image.startsWith('![')) return image;
+      const target = this.link(href);
+      return target.kind === 'url' ? `[${image}](${hrefOf(target.href)})` : image;
+    };
     const attrs = node.attrs ?? {};
 
     const attributes: string[] = [];
@@ -667,17 +705,27 @@ class Renderer {
     if (align === undefined) this.warn(`figure layout unknown: ${layout.slice(0, 30)}`);
     const width = Number(attrs.width);
     if (align !== 'wide' && align !== 'full' && Number.isFinite(width) && width > 0) {
-      if (attrs.widthType === 'pixel') attributes.push(`data-width="${clampInt(width, FIGURE_WIDTH_MIN, FIGURE_WIDTH_MAX)}"`);
-      else if (width < 100) attributes.push(`data-percent="${clampInt(width, FIGURE_PERCENT_MIN, 100)}"`);
+      if (attrs.widthType === 'pixel') {
+        const value = clampInt(width, FIGURE_WIDTH_MIN, FIGURE_WIDTH_MAX);
+        if (value !== Math.round(width)) this.warn(`figure width clamped: ${Math.round(width)} -> ${value}`);
+        attributes.push(`data-width="${value}"`);
+      } else if (width > 100) {
+        this.warn(`figure width over 100%: ${Math.round(width)} dropped`);
+      } else if (width < 100) {
+        const value = clampInt(width, FIGURE_PERCENT_MIN, 100);
+        if (value !== Math.round(width)) this.warn(`figure width clamped: ${Math.round(width)}% -> ${value}%`);
+        attributes.push(`data-percent="${value}"`);
+      }
     }
     if (align && align !== 'center') attributes.push(`data-align="${align}"`);
 
-    const fallback = [image, captionText].filter(Boolean).join('\n\n');
+    const fallback = [linked(), captionText].filter(Boolean).join('\n\n');
     if (!image.startsWith('![') || this.profile !== 'page' || (attributes.length === 0 && !captionText)) return fallback;
     if (!this.richOk) {
       this.warn(`figure nested: inside ${this.where}, size and alignment dropped`);
       return fallback;
     }
+    if (href) this.warn('figure link dropped: the image link cannot be kept inside a figure');
     return `<figure${attributes.length > 0 ? ` ${attributes.join(' ')}` : ''}>\n\n${image}${captionText ? `\n\n${captionText}` : ''}\n\n</figure>`;
   }
 
@@ -903,6 +951,9 @@ class Renderer {
   /** toc, children/pagetree and contentbylabel → `<toc>`, `<children>`, `<pages-by-label>` (§1.4). */
   private richMacro(node: AdfNode, key: string): string {
     const open = (tag: string, attributes: string[]) => `<${tag}${attributes.length > 0 ? ` ${attributes.join(' ')}` : ''}>\n</${tag}>`;
+    const lost = (names: string[]) => {
+      for (const name of names) if (macroParam(node, name)) this.warn(`macro ${key}: ${name} lost`);
+    };
     let tag: string;
     let note: string;
     const attributes: string[] = [];
@@ -910,20 +961,37 @@ class Renderer {
       tag = 'toc';
       note = 'Tabla de contenidos';
       const level = Number(macroParam(node, 'maxLevel'));
-      if (Number.isFinite(level) && level >= 1) attributes.push(`data-max-level="${clampInt(level, 1, TOC_LEVEL_MAX)}"`);
+      if (Number.isFinite(level) && level >= 1) {
+        const value = clampInt(level, 1, TOC_LEVEL_MAX);
+        if (value !== Math.round(level)) this.warn(`macro toc: maxLevel ${Math.round(level)} cut to ${value}`);
+        attributes.push(`data-max-level="${value}"`);
+      }
+      const min = Number(macroParam(node, 'minLevel'));
+      if (Number.isFinite(min) && min > 1) this.warn(`macro toc: minLevel ${Math.round(min)} lost`);
+      lost(['include', 'exclude']);
     } else if (key === 'contentbylabel') {
       tag = 'pages-by-label';
-      const raw = macroParam(node, 'labels') ?? labelsOfCql(macroParam(node, 'cql')) ?? '';
-      const names = raw.split(/[\s,]+/).filter(Boolean);
+      const cql = macroParam(node, 'cql') ?? '';
+      const raw = macroParam(node, 'labels') ?? labelsOfCql(cql) ?? '';
       const labels: string[] = [];
-      for (const name of names) {
-        const normal = normalizeLabel(name);
+      let and = /\band\b/i.test(cql) && (cql.match(/label\s*(?:=|in)/gi)?.length ?? 0) > 1;
+      if (/label\s*(?:!=|not\s+in)/i.test(cql)) this.warn('macro contentbylabel: label exclusion in the cql lost');
+      if (/\bspace\s*(?:=|in|\.key|!=|not)/i.test(cql)) this.warn('macro contentbylabel: space filter lost');
+      for (const name of raw.split(/[\s,]+/).filter(Boolean)) {
+        if (name.startsWith('-')) {
+          this.warn(`macro contentbylabel: exclusion dropped: ${name.slice(0, 40)}`);
+          continue;
+        }
+        if (name.startsWith('+')) and = true;
+        const normal = normalizeLabel(name.replace(/^\+/, ''));
         if (!normal) {
           this.warn(`macro contentbylabel: label dropped: ${name.slice(0, 40)}`);
           continue;
         }
         if (!labels.includes(normal)) labels.push(normal);
       }
+      if (and && labels.length > 1) this.warn('macro contentbylabel: AND between labels became any of them');
+      lost(['spaces', 'type', 'sort']);
       if (labels.length > LABELS_MAX) {
         this.warn(`macro contentbylabel: ${labels.length} labels, only the first ${LABELS_MAX} kept`);
         labels.length = LABELS_MAX;
@@ -935,14 +1003,21 @@ class Renderer {
       note = `Páginas con las etiquetas: ${labels.join(', ')}`;
       attributes.push(`data-labels="${labels.join(',')}"`);
       const max = Number(macroParam(node, 'max'));
-      if (Number.isFinite(max) && max >= 1 && Math.round(max) !== LABEL_LIMIT_DEFAULT) attributes.push(`data-limit="${clampInt(max, 1, LABEL_LIMIT_MAX)}"`);
+      if (Number.isFinite(max) && max >= 1) {
+        const value = clampInt(max, 1, LABEL_LIMIT_MAX);
+        if (value !== Math.round(max)) this.warn(`macro contentbylabel: max ${Math.round(max)} cut to ${value}`);
+        if (value !== LABEL_LIMIT_DEFAULT) attributes.push(`data-limit="${value}"`);
+      }
     } else {
       tag = 'children';
       note = 'Páginas hijas';
-      const root = macroParam(node, 'root');
-      if (root && root !== '@self') this.warn(`macro ${key}: root ${root.slice(0, 30)} ignored, the current page is used`);
+      for (const name of ['page', 'root']) {
+        const target = macroParam(node, name);
+        if (target && target !== '@self') this.warn(`macro ${key}: ${name} ${target.slice(0, 30)} ignored, the current page is used`);
+      }
       const depth = Number(macroParam(node, 'depth'));
       const all = macroParam(node, 'all')?.toLowerCase() === 'true';
+      if (!all && Number.isFinite(depth) && depth > CHILDREN_DEPTH_MAX) this.warn(`macro ${key}: depth ${Math.round(depth)} cut to ${CHILDREN_DEPTH_MAX}`);
       const value = all ? CHILDREN_DEPTH_MAX : Number.isFinite(depth) && depth >= 1 ? clampInt(depth, 1, CHILDREN_DEPTH_MAX) : key === 'pagetree' ? CHILDREN_DEPTH_MAX : 1;
       if (value > 1) attributes.push(`data-depth="${value}"`);
     }
@@ -955,7 +1030,26 @@ class Renderer {
 
   // ---- media ----
 
+  /** The href of the `link` mark of a media node, or undefined. */
+  private mediaHref(node: AdfNode): string | undefined {
+    const href = (node.marks ?? []).find((mark) => mark?.type === 'link')?.attrs?.href;
+    return typeof href === 'string' && href.trim() ? href : undefined;
+  }
+
+  /** A media node; one with a link mark stays a linked image `[![name](attachment:…)](url)`. */
+  private linkedMedia(node: AdfNode): string {
+    const image = this.media(node.attrs ?? {});
+    const href = this.mediaHref(node);
+    if (!href || !image.startsWith('![')) return image;
+    const target = this.link(href);
+    return target.kind === 'url' ? `[${image}](${hrefOf(target.href)})` : image;
+  }
+
   media(attrs: Record<string, unknown>): string {
+    if (this.captionDepth > 0) {
+      this.warn('caption image dropped');
+      return '';
+    }
     const alt = typeof attrs.alt === 'string' ? attrs.alt.trim() : '';
     if (attrs.type === 'external') {
       const url = typeof attrs.url === 'string' ? attrs.url.trim() : '';
@@ -1019,7 +1113,7 @@ class Renderer {
         return this.card(attrs);
       case 'media':
       case 'mediaInline':
-        return this.media(attrs);
+        return this.linkedMedia(node);
       case 'extension':
       case 'inlineExtension':
       case 'bodiedExtension':

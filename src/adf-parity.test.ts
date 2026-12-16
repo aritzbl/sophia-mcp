@@ -1100,14 +1100,14 @@ describe('ADF custom panels (contract §1.7, §4)', () => {
     assert.equal(convert2(panelOf({ panelType: 'custom', panelColor: '#ffebe6' }, p(t('x')))).markdown, '> [!PANEL bg=red-light]\n> x');
   });
 
-  it('an approximated color warns; an unmapped icon is dropped with a warning; a bare custom panel is a note', () => {
+  it('an approximated color warns; an unmapped icon is dropped with a warning; a bare custom panel stays a PANEL', () => {
     const approx = convert2(panelOf({ panelType: 'custom', panelColor: '#3cb371' }, p(t('x'))));
     assert.match(approx.markdown, /^> \[!PANEL bg=green-(light|medium|strong)\]/);
     assert.deepEqual(approx.warnings.map(warningKind), ['color approximated']);
     const icon = convert2(panelOf({ panelType: 'custom', panelColor: '#e3fcef', panelIcon: ':no_such:' }, p(t('x'))));
     assert.equal(icon.markdown, '> [!PANEL bg=green-light]\n> x');
     assert.deepEqual(icon.warnings.map(warningKind), ['panel icon unmapped']);
-    assert.equal(convert2(panelOf({ panelType: 'custom' }, p(t('x')))).markdown, '> [!NOTE]\n> x');
+    assert.equal(convert2(panelOf({ panelType: 'custom' }, p(t('x')))).markdown, '> [!PANEL]\n> x');
     assert.equal(convert2(panelOf({ panelType: 'warning' }, p(t('x')))).markdown, '> [!WARNING]\n> x');
   });
 });
@@ -1236,7 +1236,7 @@ function panelMarker(text: string): { kind: string; bg?: string; icon?: string |
       bg = attr[2];
     } else {
       const graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(attr[2]));
-      if (icon !== undefined || graphemes.length !== 1 || !/\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(attr[2])) return null;
+      if (icon !== undefined || graphemes.length !== 1 || !(/^\p{Regional_Indicator}{2}$/u.test(attr[2]) || (/\p{Extended_Pictographic}/u.test(attr[2]) && !/\u20e3/.test(attr[2])))) return null;
       icon = attr[2];
     }
     rest = rest.slice(attr[0].length);
@@ -1659,5 +1659,123 @@ describe('ADF batch 2 output is read back by the reference parser', () => {
     assert.equal(parsed.cards.length, 1);
     assert.deepEqual(parsed.embeds.map((embed) => embed.render), ['youtube']);
     assert.equal(parsed.span.length + parsed.mark.length, 2);
+  });
+});
+
+describe('ADF batch 2 review fixes', () => {
+  const kinds = (warnings: string[]) => warnings.map(warningKind);
+
+  it('1. children: the page and root parameters keep the block and warn', () => {
+    const page = convert2(ext('extension', 'children', { page: 'Other page', depth: '2' }));
+    assert.equal(page.markdown, '<children data-depth="2">\n</children>');
+    assert.deepEqual(page.warnings, ['macro children: page Other page ignored, the current page is used']);
+    assert.deepEqual(convert2(ext('extension', 'children', { page: '@self' })).warnings, []);
+    assert.deepEqual(convert2(ext('extension', 'pagetree', { root: '@home' })).warnings, ['macro pagetree: root @home ignored, the current page is used']);
+  });
+
+  it('2. contentbylabel: exclusions are dropped, AND warns, lost filters warn; toc warns about what it loses', () => {
+    const excluded = convert2(ext('extension', 'contentbylabel', { labels: 'a,-b' }));
+    assert.match(excluded.markdown, /data-labels="a"/);
+    assert.deepEqual(excluded.warnings, ['macro contentbylabel: exclusion dropped: -b']);
+    const onlyExcluded = convert2(ext('extension', 'contentbylabel', { labels: '-b' }));
+    assert.equal(onlyExcluded.markdown, '');
+    const and = convert2(ext('extension', 'contentbylabel', { labels: '+a,+b' }));
+    assert.match(and.markdown, /data-labels="a,b"/);
+    assert.deepEqual(and.warnings, ['macro contentbylabel: AND between labels became any of them']);
+    const cql = convert2(ext('extension', 'contentbylabel', { cql: 'label = "a" and label = "b" and space = "ENG"' }));
+    assert.deepEqual(cql.warnings, ['macro contentbylabel: space filter lost', 'macro contentbylabel: AND between labels became any of them']);
+    const notIn = convert2(ext('extension', 'contentbylabel', { cql: 'label = "a" and label != "c"' }));
+    assert.ok(notIn.warnings.some((warning) => /exclusion/.test(warning)));
+    const filters = convert2(ext('extension', 'contentbylabel', { labels: 'a', spaces: 'ENG', type: 'page', sort: 'title', max: '99' }));
+    assert.deepEqual(filters.warnings, ['macro contentbylabel: spaces lost', 'macro contentbylabel: type lost', 'macro contentbylabel: sort lost', 'macro contentbylabel: max 99 cut to 50']);
+    assert.match(filters.markdown, /data-limit="50"/);
+    const toc = convert2(ext('extension', 'toc', { minLevel: '2', maxLevel: '4', include: 'x', exclude: 'y' }));
+    assert.equal(toc.markdown, '<toc data-max-level="4">\n</toc>');
+    assert.deepEqual(toc.warnings, ['macro toc: minLevel 2 lost', 'macro toc: include lost', 'macro toc: exclude lost']);
+  });
+
+  it('3. a card with no url warns', () => {
+    for (const node of [{ type: 'blockCard', attrs: { datasource: { id: 'x' } } }, { type: 'blockCard', attrs: {} }, { type: 'embedCard' }]) {
+      const result = convert2(node);
+      assert.equal(result.markdown, '');
+      assert.deepEqual(result.warnings, ['card: no url, dropped']);
+    }
+    assert.deepEqual(convert2(p({ type: 'inlineCard', attrs: {} })).warnings, ['card: no url, dropped']);
+  });
+
+  it('4. a custom panel never becomes a note: white, missing and unrecognised colours', () => {
+    const custom = (attrs: Record<string, unknown>) => convert2(panelOf({ panelType: 'custom', ...attrs }, p(t('x'))));
+    assert.equal(custom({ panelColor: '#ffffff' }).markdown, '> [!PANEL bg=white]\n> x');
+    assert.equal(custom({ panelColor: 'white' }).markdown, '> [!PANEL bg=white]\n> x');
+    assert.equal(custom({}).markdown, '> [!PANEL]\n> x');
+    assert.equal(custom({ panelColor: 'transparent' }).markdown, '> [!PANEL]\n> x');
+    const unknown = custom({ panelColor: 'var(--ds-background-accent-blue-subtler)' });
+    assert.equal(unknown.markdown, '> [!PANEL bg=blue-light]\n> x');
+    assert.deepEqual(kinds(unknown.warnings), ['color unrecognized']);
+    const odd = custom({ panelColor: 'papayawhip' });
+    assert.equal(odd.markdown, '> [!PANEL]\n> x');
+    assert.deepEqual(kinds(odd.warnings), ['color unrecognized']);
+    assert.deepEqual(validateBody(custom({ panelColor: '#ffffff' }).markdown), []);
+  });
+
+  it('5. a caption drops images with a warning and turns cards into plain links', () => {
+    const result = convert2(
+      single(
+        { layout: 'wide' },
+        caption(t('Ver '), { type: 'inlineCard', attrs: cardAttrs('https://gitlab.com/g/r/-/merge_requests/1', 'MR') }, t(' '), { type: 'embedCard', attrs: { url: 'https://www.youtube.com/watch?v=abcDEF12345' } }, { type: 'mediaInline', attrs: { id: 'file-1' } }),
+      ),
+    );
+    assert.match(result.markdown, /\n\nVer \[MR\]\(https:\/\/gitlab\.com\/g\/r\/-\/merge_requests\/1\) \[https:\/\/www\.youtube\.com\/watch\?v=abcDEF12345\]\(https:\/\/www\.youtube\.com\/watch\?v=abcDEF12345\)\n\n<\/figure>$/);
+    assert.deepEqual(result.warnings, ['caption image dropped']);
+    assert.deepEqual(validateBody(result.markdown), []);
+    // outside a caption a card is still a card
+    assert.match(convert2(p({ type: 'inlineCard', attrs: cardAttrs('https://gitlab.com/g', 'G') })).markdown, /card:/);
+  });
+
+  it('6. the panel icon must be exactly one emoji on every path', () => {
+    const icon = (attrs: Record<string, unknown>) => convert2(panelOf({ panelType: 'custom', panelColor: '#e3fcef', ...attrs }, p(t('x'))));
+    assert.equal(icon({ panelIconText: '👍🏽' }).markdown, '> [!PANEL bg=green-light icon=👍🏽]\n> x');
+    assert.equal(icon({ panelIconText: '🇦🇷' }).markdown, '> [!PANEL bg=green-light icon=🇦🇷]\n> x');
+    assert.equal(icon({ panelIconText: '👨‍👩‍👧' }).markdown, '> [!PANEL bg=green-light icon=👨‍👩‍👧]\n> x');
+    for (const bad of [{ panelIconText: '🇦' }, { panelIconText: '1️⃣' }, { panelIconText: '🍓🍓' }, { panelIconId: '0031-20e3' }, { panelIconId: '1f1e6' }, { panelIconId: '1f353-1f353' }, { panelIconText: '7' }]) {
+      const result = icon(bad);
+      assert.equal(result.markdown, '> [!PANEL bg=green-light]\n> x', JSON.stringify(bad));
+      assert.deepEqual(kinds(result.warnings), ['panel icon unmapped'], JSON.stringify(bad));
+    }
+    // an unusable text falls through to a good id
+    assert.equal(icon({ panelIconText: '🍓🍓', panelIconId: '1f353' }).markdown, '> [!PANEL bg=green-light icon=🍓]\n> x');
+  });
+
+  it('7. a link mark on media: a linked image when bare, dropped with a warning in a figure', () => {
+    const link = { type: 'link', attrs: { href: 'https://example.com/page' } };
+    const linkedMedia = { type: 'media', attrs: { id: 'file-1', type: 'file' }, marks: [link] };
+    const bare = convert2({ type: 'mediaSingle', attrs: { layout: 'center' }, content: [linkedMedia] });
+    assert.match(bare.markdown, /^\[!\[diagram\.png\]\(attachment:[0-9a-f-]{36}\)\]\(https:\/\/example\.com\/page\)$/);
+    assert.deepEqual(bare.warnings, []);
+    const figure = convert2({ type: 'mediaSingle', attrs: { layout: 'wide' }, content: [linkedMedia] });
+    assert.match(figure.markdown, /^<figure data-align="wide">\n\n!\[diagram\.png\]\(attachment:[0-9a-f-]{36}\)\n\n<\/figure>$/);
+    assert.equal(kinds(figure.warnings)[0], 'figure link dropped');
+    assert.deepEqual(validateBody(figure.markdown), []);
+    const inGroup = convert2({ type: 'mediaGroup', content: [linkedMedia] });
+    assert.match(inGroup.markdown, /^\[!\[diagram\.png\]/);
+  });
+
+  it('8. silent clamps warn; comments take the same block syntax, only files change', () => {
+    const long = convert2(expandOf('y'.repeat(250), p(t('x'))));
+    assert.deepEqual(long.warnings, ['expand title cut: 250 characters to 200']);
+    const tall = convert2(single({ layout: 'center', width: 150 }));
+    assert.deepEqual(kinds(tall.warnings), ['figure width over 100%']);
+    assert.match(tall.markdown, /^!\[/);
+    assert.deepEqual(kinds(convert2(single({ layout: 'center', width: 2, widthType: 'pixel' })).warnings), ['figure width clamped']);
+    assert.deepEqual(kinds(convert2(ext('extension', 'toc', { maxLevel: '9' })).warnings), ['macro toc']);
+    assert.deepEqual(kinds(convert2(ext('extension', 'children', { depth: '9' })).warnings), ['macro children']);
+    // sophia-api gives comments the same body analysis as pages (only attachments differ), so only figures change
+    const comment = adfToMarkdown(doc(expandOf('E', p(t('x'))), ext('extension', 'toc'), single({ layout: 'wide' }, caption(t('Pie')))), ctx2, 'comment');
+    assert.match(comment.markdown, /^<details>\n<summary>E<\/summary>\n\nx\n\n<\/details>\n\n<toc>\n<\/toc>\n\n/);
+    assert.ok(!comment.markdown.includes('<figure'));
+  });
+
+  it('9. the purple highlight is #dfd8fd', () => {
+    assert.deepEqual(highlightOf('#dfd8fd'), { name: 'purple-light' });
   });
 });
