@@ -91,6 +91,8 @@ export interface CfAttachment {
   downloadLink: string;
   createdAt?: string;
   authorId?: string;
+  /** `current`, or `archived` for the files of an archived page. */
+  status?: string;
 }
 
 export interface CfComment {
@@ -118,6 +120,12 @@ const record = (value: unknown): Json =>
 const str = (value: unknown): string | undefined =>
   typeof value === 'string' && value ? value : undefined;
 const text = (value: unknown): string => (value === undefined || value === null ? '' : String(value));
+/**
+ * A date as an ISO string. The v2 folder routes answer `createdAt` as epoch milliseconds (a number), the
+ * page routes as an ISO string; both are accepted.
+ */
+const instant = (value: unknown): string | undefined =>
+  str(value) ?? (typeof value === 'number' && Number.isFinite(value) && value > 0 ? new Date(value).toISOString() : undefined);
 
 /** Runs `work` on every item, at most `limit` at a time, keeping the order of the results. */
 export async function mapLimit<T, R>(
@@ -432,18 +440,21 @@ export class ConfluenceClient {
       fileSize: Number(row.fileSize) || 0,
       fileId: text(row.fileId),
       downloadLink: text(row.downloadLink),
-      createdAt: str(row.createdAt) ?? str(record(row.version).createdAt),
+      createdAt: instant(row.createdAt) ?? str(record(row.version).createdAt),
       authorId: str(record(row.version).authorId),
+      status: str(row.status),
     }));
   }
 
   /**
    * The URL to download the current file of an attachment, on the configured origin. It is the REST
    * download endpoint (scope `read:attachment:confluence`), not the attachment's `downloadLink`: that one
-   * is a site path, which the api.atlassian.com gateway of scoped tokens does not serve.
+   * is a site path, which the api.atlassian.com gateway of scoped tokens does not serve. The files of an
+   * archived page are `archived` too, and that endpoint answers 404 for them unless it is asked for that status.
    */
-  downloadUrl(pageId: string, attachmentId: string): string {
-    return `${this.base}/wiki/rest/api/content/${enc(pageId)}/child/attachment/${enc(attachmentId)}/download`;
+  downloadUrl(pageId: string, attachmentId: string, status?: string): string {
+    const url = `${this.base}/wiki/rest/api/content/${enc(pageId)}/child/attachment/${enc(attachmentId)}/download`;
+    return status === 'archived' ? `${url}?status=archived` : url;
   }
 
   /**
@@ -546,8 +557,8 @@ function node(row: Json, type: 'page' | 'folder'): CfNode {
     title: text(row.title),
     parentId: str(row.parentId) ?? null,
     parentType: str(row.parentType) ?? null,
-    authorId: str(row.authorId),
-    createdAt: str(row.createdAt),
+    authorId: str(row.authorId) ?? str(record(row.version).authorId),
+    createdAt: instant(row.createdAt) ?? str(record(row.version).createdAt),
     version: row.version ? versionRef(row.version) : undefined,
   };
 }

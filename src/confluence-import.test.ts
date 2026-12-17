@@ -184,7 +184,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
       ]);
     }
     if (path === '/wiki/api/v2/folders/900') {
-      return answer(200, { id: '900', title: 'Docs', parentId: null, parentType: null, authorId: 'acc1', createdAt: '2019-12-01T10:00:00.000Z' });
+      // The real v2 folder route answers createdAt as epoch milliseconds, not as an ISO string.
+      return answer(200, { id: '900', title: 'Docs', parentId: null, parentType: null, authorId: 'acc1', createdAt: Date.parse('2019-12-01T10:00:00.000Z'), version: { number: 1, authorId: 'acc1', createdAt: '2019-12-01T10:00:44.000Z' } });
     }
     if (path === '/wiki/api/v2/pages/100') {
       const found = version ? versions.find((v) => v.number === Number(version)) : versions[versions.length - 1];

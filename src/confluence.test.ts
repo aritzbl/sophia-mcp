@@ -111,6 +111,24 @@ describe('Confluence REST client', () => {
       if (path === '/wiki/api/v2/pages/403') return { status: 403 };
       if (path === '/wiki/api/v2/spaces') return { status: 200, body: { results: [{ id: '10', key: 'ENG', name: 'Engineering' }], _links: {} } };
       if (path === '/wiki/rest/api/user') return { status: 200, body: { displayName: 'Ana', email: 'ana@example.test' } };
+      if (path === '/wiki/api/v2/folders/900') {
+        return { status: 200, body: { id: '900', title: 'Journey Map', authorId: 'acc1', createdAt: 1749741574865, version: { number: 1, authorId: 'acc1', createdAt: '2025-06-12T15:20:18.769Z' } } };
+      }
+      if (path === '/wiki/api/v2/folders/901') {
+        return { status: 200, body: { id: '901', title: 'No dates', version: { number: 1, authorId: 'acc2', createdAt: '2025-06-13T09:00:00.000Z' } } };
+      }
+      if (path === '/wiki/api/v2/pages/55/attachments') {
+        return {
+          status: 200,
+          body: {
+            results: [
+              { id: 'att1', title: 'old.png', mediaType: 'image/png', status: 'archived', version: { authorId: 'acc1', createdAt: '2024-02-16T19:26:12.000Z' } },
+              { id: 'att2', title: 'new.png', mediaType: 'image/png', status: 'current', createdAt: 1708111572000, version: { authorId: 'acc1' } },
+            ],
+            _links: {},
+          },
+        };
+      }
       return { status: 404 };
     });
   });
@@ -194,6 +212,25 @@ describe('Confluence REST client', () => {
     const missing = await gateway.page('nope').catch((e: unknown) => e);
     assert.ok(!(missing as Error).message.includes('cloud-123'));
     assert.equal(gateway.downloadUrl('1', 'att7'), `http://127.0.0.1:${site.port}/ex/confluence/cloud-123/wiki/rest/api/content/1/child/attachment/att7/download`);
+  });
+
+  it('reads folder dates given as epoch milliseconds, and falls back to the version author and date', async () => {
+    const folder = await client().folder('900');
+    assert.deepEqual([folder.authorId, folder.createdAt], ['acc1', '2025-06-12T15:19:34.865Z']);
+    const bare = await client().folder('901');
+    assert.deepEqual([bare.authorId, bare.createdAt], ['acc2', '2025-06-13T09:00:00.000Z']);
+  });
+
+  it('keeps the status of attachments and downloads archived ones with status=archived', async () => {
+    const files = await client().attachments('55');
+    assert.deepEqual(files.map((f) => [f.id, f.status, f.createdAt]), [
+      ['att1', 'archived', '2024-02-16T19:26:12.000Z'],
+      ['att2', 'current', '2024-02-16T19:26:12.000Z'],
+    ]);
+    const base = `http://127.0.0.1:${site.port}/wiki/rest/api/content/55/child/attachment`;
+    assert.equal(client().downloadUrl('55', 'att1', 'archived'), `${base}/att1/download?status=archived`);
+    assert.equal(client().downloadUrl('55', 'att2', 'current'), `${base}/att2/download`);
+    assert.equal(client().downloadUrl('55', 'att2'), `${base}/att2/download`);
   });
 
   it('reads user names, and keeps going when an account cannot be read', async () => {
