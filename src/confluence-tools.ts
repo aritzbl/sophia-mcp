@@ -760,7 +760,7 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
         pageId,
         id: importId('confluence_attachment', attachment.id),
         sourceId: attachment.id,
-        url: client.downloadUrl(input.content_id, attachment.id),
+        url: client.downloadUrl(input.content_id, attachment.id, attachment.status),
         fileName: attachment.title,
         contentType: attachment.mediaType,
         uploadedByUserId: mapping.people[attachment.authorId as string],
