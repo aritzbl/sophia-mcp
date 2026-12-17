@@ -147,7 +147,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     },
     {
       number: 3, authorId: 'acc1', createdAt: '2020-03-01T10:00:00.000Z', title: 'Runbook 3',
-      adf: doc(p(t('self', [{ type: 'link', attrs: { href: 'https://x.atlassian.net/wiki/spaces/ENG/pages/100/Runbook' } }])), { type: 'extension', attrs: { extensionKey: 'toc' } }),
+      adf: doc(p(t('self', [{ type: 'link', attrs: { href: 'https://x.atlassian.net/wiki/spaces/ENG/pages/100/Runbook' } }])), { type: 'extension', attrs: { extensionKey: 'recently-updated' } }),
     },
   ];
 
@@ -323,7 +323,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const result = await call('confluence_preview', { page_id: '100', version: 3, mapping_path: mappingPath });
     assert.match(result.text, /"Runbook 3" · page 100 · version 3/);
     assert.match(result.text, new RegExp(`\\[self\\]\\(/sophia/spaces/ENGX/pages/${importId('confluence_page', '100')}\\)`));
-    assert.match(result.text, /Warnings: macro toc ×1/);
+    assert.match(result.text, /Warnings: macro recently-updated ×1/);
     const two = await call('confluence_preview', { page_id: '100', version: 2, mapping_path: mappingPath });
     assert.match(two.text, new RegExp(`@\\[Bo\\]\\(user:${U2}\\)`));
     assert.match(two.text, new RegExp(`!\\[diagram\\.png\\]\\(attachment:${importId('confluence_attachment', 'att1')}\\)`));
@@ -389,7 +389,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     assert.match(result.text, /versions: 3 imported, 0 already there/);
     assert.match(result.text, /files: 1 imported, 0 already there/);
     assert.match(result.text, /comments: 3 imported, 0 already there/);
-    assert.match(result.text, /warnings: macro toc ×1/);
+    assert.match(result.text, /warnings: macro recently-updated ×1/);
     assert.ok(confluenceSeen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 

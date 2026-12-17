@@ -1,7 +1,8 @@
 import { attachmentToken } from './attachments.js';
-import { emojiOfNode } from './emoji.js';
+import { atlassianEmoji, emojiFromHex, emojiOfNode } from './emoji.js';
 import { importId } from './ids.js';
-import { paletteOf } from './palette.js';
+import { normalizeLabel } from './labels.js';
+import { highlightOf, paletteOf, textColorOf } from './palette.js';
 import { pagePath } from './sophia.js';
 
 /**
@@ -77,7 +78,25 @@ const PANELS: Record<string, string> = {
 };
 
 /** Macros that only make sense in Confluence: dropped (with a warning). */
-const DROPPED_MACROS = new Set(['toc', 'children', 'pagetree', 'recently-updated']);
+const DROPPED_MACROS = new Set(['recently-updated']);
+
+/** Macros Sophia has a block for (contract §1.4); they may arrive as extension, inlineExtension or bodiedExtension. */
+const RICH_MACROS = new Set(['toc', 'children', 'pagetree', 'contentbylabel']);
+
+const FIGURE_ALIGN: Readonly<Record<string, string>> = {
+  center: 'center', 'align-center': 'center', 'align-start': 'start', 'align-end': 'end', wide: 'wide', 'full-width': 'full', 'wrap-left': 'wrap-start', 'wrap-right': 'wrap-end',
+};
+/** Limits of the new body syntax (contract §1.1 to §1.5). */
+const FIGURE_WIDTH_MIN = 40;
+const FIGURE_WIDTH_MAX = 4000;
+const FIGURE_PERCENT_MIN = 10;
+const INDENT_MAX = 6;
+const TOC_LEVEL_MAX = 6;
+const CHILDREN_DEPTH_MAX = 3;
+const LABELS_MAX = 10;
+const LABEL_LIMIT_MAX = 50;
+const LABEL_LIMIT_DEFAULT = 10;
+const SUMMARY_MAX = 200;
 
 const TITLE_LIMIT = 80;
 
@@ -255,6 +274,8 @@ function isOneLine(cell: AdfNode): boolean {
   if (content.length === 0) return true;
   const [only] = content;
   if (only.type !== 'paragraph') return false;
+  if (blockFormat(only)) return false;
+  if ((only.content ?? []).some((child) => isRichMacro(child))) return false;
   return (only.content ?? []).every((child) => child.type !== 'hardBreak' && !BLOCK_TYPES.has(child.type ?? '') && child.type !== 'mediaInline' && child.type !== 'media');
 }
 
@@ -270,6 +291,61 @@ function columnPercentages(raw: number[]): number[] | undefined {
   return scaled.every((width) => Math.abs(width - equal) <= 1) ? undefined : scaled;
 }
 
+// ------------------------------------------------------------ block formats ----
+
+const clampInt = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(value)));
+
+/** The alignment and indentation marks of a paragraph or heading, as the attributes of `<block>`; undefined when there is nothing to write. */
+function blockFormat(node: AdfNode): { align?: 'center' | 'end'; indent?: number } | undefined {
+  let align: 'center' | 'end' | undefined;
+  let indent: number | undefined;
+  for (const mark of node.marks ?? []) {
+    if (mark?.type === 'alignment') {
+      const value = String(mark.attrs?.align ?? '');
+      if (value === 'center' || value === 'end') align = value;
+    } else if (mark?.type === 'indentation') {
+      const level = Number(mark.attrs?.level);
+      if (Number.isFinite(level) && level >= 1) indent = clampInt(level, 1, INDENT_MAX);
+    }
+  }
+  return align || indent ? { align, indent } : undefined;
+}
+
+/** The emoji of a custom panel from its hex id or its short name. */
+/** The labels of a CQL such as `label = "a" and label in ("b", "c")`. */
+function labelsOfCql(cql: string | undefined): string | undefined {
+  if (!cql) return undefined;
+  const names: string[] = [];
+  for (const match of cql.matchAll(/label\s*(?:=|in)\s*(\([^)]*\)|"[^"]*"|'[^']*'|[^\s)]+)/gi)) {
+    for (const name of match[1].matchAll(/"([^"]*)"|'([^']*)'|([^\s,()"']+)/g)) names.push(name[1] ?? name[2] ?? name[3]);
+  }
+  return names.length > 0 ? names.join(',') : undefined;
+}
+
+/** One emoji grapheme (B18): simple, with VS16, a ZWJ sequence, a flag (two regional indicators) or a skin tone. A digit, a keycap or a lone regional indicator is not one. */
+function isOneEmoji(text: string): boolean {
+  const segments = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text));
+  if (segments.length !== 1) return false;
+  if (/^\p{Regional_Indicator}{2}$/u.test(text)) return true;
+  return /\p{Extended_Pictographic}/u.test(text) && !/[\u20e3]/.test(text);
+}
+
+const NO_FILL = /^(transparent|none|initial|inherit|unset)$|^rgba?\(.*,\s*0(\.0+)?\s*\)$/;
+
+const macroKeyOf = (node: AdfNode): string => String(node.attrs?.extensionKey ?? node.attrs?.extensionType ?? '');
+
+/** A macro node that becomes one of the content-less blocks (toc, children, pages-by-label). */
+function isRichMacro(node: AdfNode | undefined): boolean {
+  return !!node && (node.type === 'extension' || node.type === 'inlineExtension' || node.type === 'bodiedExtension') && RICH_MACROS.has(macroKeyOf(node));
+}
+
+/** A macro parameter (`parameters.macroParams.<name>.value`) as text. */
+function macroParam(node: AdfNode, name: string): string | undefined {
+  const params = (node.attrs?.parameters as { macroParams?: Record<string, { value?: unknown } | undefined> } | undefined)?.macroParams;
+  const value = params?.[name]?.value;
+  return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : undefined;
+}
+
 // ---------------------------------------------------------------- renderer ----
 
 class Renderer {
@@ -278,6 +354,11 @@ class Renderer {
   /** How many rich-table cells / columns blocks we are inside: the grammar does not nest them. */
   private cellDepth = 0;
   private columnsDepth = 0;
+  /** How many `<details>` blocks and flattened GFM tables we are inside. */
+  private detailsDepth = 0;
+  private gfmDepth = 0;
+  /** Inside the caption of a figure: no images and no cards. */
+  private captionDepth = 0;
   /** The containers that prefix every line (blockquote, panel, list item) we are inside: rich blocks cannot live there. */
   private containers: string[] = [];
 
@@ -354,21 +435,30 @@ class Renderer {
     return { kind: 'url', href: value };
   }
 
-  /** inlineCard / blockCard / embedCard. */
-  card(attrs: Record<string, unknown>): string {
-    const data = attrs.data as { url?: unknown } | undefined;
+  /**
+   * inlineCard / blockCard / embedCard. A card to an imported Confluence page stays an internal link; an
+   * external http(s) URL becomes `[Title](card:url)` (or `embed:url`); a Jira key stays plain text.
+   */
+  card(attrs: Record<string, unknown>, scheme: 'card' | 'embed' = 'card'): string {
+    const data = attrs.data as { url?: unknown; name?: unknown } | undefined;
     const raw = typeof attrs.url === 'string' ? attrs.url : typeof data?.url === 'string' ? data.url : '';
-    if (!raw) return '';
+    if (!raw) {
+      this.warn('card: no url, dropped');
+      return '';
+    }
     const target = this.link(raw);
     if (target.kind === 'none') return escapeText(raw);
     if (target.kind === 'jira') return escapeText(target.mapped);
-    const internal = target.href.startsWith('/sophia/');
-    const label = internal
-      ? (target.pageId ? this.ctx.pageTitles?.get(target.pageId) : undefined) ??
-        target.title ??
-        `page ${target.href.split('/').pop()?.slice(0, 8) ?? ''}`
-      : raw;
-    return `[${escapeText(label)}](${hrefOf(target.href)})`;
+    if (target.href.startsWith('/sophia/')) {
+      const label =
+        (target.pageId ? this.ctx.pageTitles?.get(target.pageId) : undefined) ?? target.title ?? `page ${target.href.split('/').pop()?.slice(0, 8) ?? ''}`;
+      return `[${escapeText(label)}](${hrefOf(target.href)})`;
+    }
+    if (!/^https?:\/\//i.test(target.href)) return `[${escapeText(raw)}](${hrefOf(target.href)})`;
+    const name = typeof data?.name === 'string' ? data.name : typeof attrs.title === 'string' ? attrs.title : '';
+    // A caption is inline Markdown with no card: a plain link, so it never turns into a block card.
+    if (this.captionDepth > 0) return `[${escapeText(tokenLabel(name) || raw)}](${hrefOf(target.href)})`;
+    return `[${escapeText(tokenLabel(name))}](${scheme}:${hrefOf(target.href)})`;
   }
 
   // ---- blocks ----
@@ -412,11 +502,13 @@ class Renderer {
     const attrs = node.attrs ?? {};
     switch (type) {
       case 'paragraph':
+        if (content.some((child) => isRichMacro(child))) return this.splitParagraph(content);
+        return this.formatted(node, escapeLineStart(this.inline(content)).trim());
       case 'caption':
         return escapeLineStart(this.inline(content)).trim();
       case 'heading': {
         const level = Math.min(Math.max(Number(attrs.level) || 1, 1), 6);
-        return `${'#'.repeat(level)} ${this.inline(content).trim().replace(/\n/g, ' ')}`;
+        return this.formatted(node, `${'#'.repeat(level)} ${this.inline(content).trim().replace(/\n/g, ' ')}`);
       }
       case 'bulletList':
       case 'orderedList':
@@ -438,23 +530,20 @@ class Renderer {
       case 'table':
         return this.table(node);
       case 'panel': {
-        const marker = PANELS[String(attrs.panelType ?? 'info')] ?? 'NOTE';
+        const marker = attrs.panelType === 'custom' ? this.customPanel(attrs) : `[!${PANELS[String(attrs.panelType ?? 'info')] ?? 'NOTE'}]`;
         const inner = this.inContainer('panel', () => this.blocks(content));
-        return quote(`[!${marker}]${inner ? `\n${inner}` : ''}`);
+        return quote(`${marker}${inner ? `\n${inner}` : ''}`);
       }
       case 'expand':
-      case 'nestedExpand': {
-        const title = typeof attrs.title === 'string' ? attrs.title.trim() : '';
-        const body = this.blocks(content);
-        return (title ? `**${escapeText(title)}**\n\n${body}` : body).trim();
-      }
+      case 'nestedExpand':
+        return this.expand(node);
       case 'mediaSingle':
-        return this.blocks(content);
+        return this.mediaSingle(node);
       case 'mediaGroup':
         return content.map((child) => this.block(child)).filter(Boolean).join('\n');
       case 'media':
       case 'mediaInline':
-        return this.media(attrs);
+        return this.linkedMedia(node);
       case 'taskList':
         return this.tasks(node).join('\n');
       case 'decisionList':
@@ -462,8 +551,9 @@ class Renderer {
           .map((item) => `- ${this.inline(item.content).trim()}`)
           .join('\n');
       case 'blockCard':
-      case 'embedCard':
         return this.card(attrs);
+      case 'embedCard':
+        return this.card(attrs, 'embed');
       case 'extension':
       case 'bodiedExtension':
         return this.extension(node);
@@ -481,6 +571,162 @@ class Renderer {
         // Inline nodes met at block level, or a node type this module does not know.
         return this.inline([node]).trim();
     }
+  }
+
+  /** Rich blocks (figure, block, details, toc…) cannot sit where a `> ` or list indent prefixes every line, nor in a flattened GFM table. */
+  private get richOk(): boolean {
+    return this.containers.length === 0 && this.gfmDepth === 0;
+  }
+
+  private get where(): string {
+    return this.gfmDepth > 0 ? 'a flattened table' : this.cellDepth > 0 && this.containers.length === 0 ? 'a table cell' : `a ${this.containers[this.containers.length - 1] ?? 'container'}`;
+  }
+
+  /** `<block>` around a paragraph or heading that has alignment or indentation marks (§1.3). */
+  private formatted(node: AdfNode, text: string): string {
+    const format = blockFormat(node);
+    if (!format || !text) return text;
+    if (!this.richOk) {
+      this.warn(`block format dropped: inside ${this.where}`);
+      return text;
+    }
+    const attributes = [format.align ? `data-align="${format.align}"` : '', format.indent ? `data-indent="${format.indent}"` : ''].filter(Boolean);
+    return `<block ${attributes.join(' ')}>\n\n${text}\n\n</block>`;
+  }
+
+  /** A paragraph that holds block macros (an inlineExtension pagetree, for one): the text around them stays paragraphs. */
+  private splitParagraph(content: AdfNode[]): string {
+    const parts: string[] = [];
+    let run: AdfNode[] = [];
+    const flush = () => {
+      const text = escapeLineStart(this.inline(run)).trim();
+      if (text) parts.push(text);
+      run = [];
+    };
+    for (const child of content) {
+      if (isRichMacro(child)) {
+        flush();
+        const macro = this.extension(child);
+        if (macro) parts.push(macro);
+      } else {
+        run.push(child);
+      }
+    }
+    flush();
+    return parts.join('\n\n');
+  }
+
+  /** `> [!PANEL bg=<palette> icon=<emoji>]` of a custom panel (§1.7). Never falls back to a note: a bare `[!PANEL]` when there is neither color nor icon. */
+  private customPanel(attrs: Record<string, unknown>): string {
+    const raw = attrs.panelColor;
+    const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    let bg: string | undefined;
+    if (text && !NO_FILL.test(text)) {
+      const color = paletteOf(raw);
+      if (color.unrecognized) {
+        this.warn(`color unrecognized: ${String(raw).slice(0, 60)}`);
+        const hue = /--ds-[a-z-]*?(gray|grey|blue|teal|green|lime|yellow|orange|red|magenta|purple)/.exec(text)?.[1];
+        const hues: Record<string, string> = { grey: 'gray', lime: 'green', magenta: 'red' };
+        if (hue) bg = `${hues[hue] ?? hue}-light`;
+      } else if (color.name) {
+        if (color.approximated) this.warn(`color approximated: ${String(raw).slice(0, 60)} -> ${color.name}`);
+        bg = color.name;
+      } else {
+        bg = 'white';
+      }
+    }
+    const iconText = typeof attrs.panelIconText === 'string' ? attrs.panelIconText.trim() : '';
+    const iconName = typeof attrs.panelIcon === 'string' ? attrs.panelIcon.trim() : '';
+    const iconId = typeof attrs.panelIconId === 'string' ? attrs.panelIconId.trim() : '';
+    let icon: string | undefined;
+    const candidates = [iconText, iconId ? emojiFromHex(iconId) : undefined, iconName ? atlassianEmoji(iconName) : undefined];
+    icon = candidates.find((candidate): candidate is string => !!candidate && isOneEmoji(candidate));
+    if (!icon && (iconText || iconName || iconId)) this.warn(`panel icon unmapped: ${(iconText || iconName || iconId).slice(0, 40)}`);
+    const parts = [bg ? `bg=${bg}` : '', icon ? `icon=${icon}` : ''].filter(Boolean);
+    return parts.length > 0 ? `[!PANEL ${parts.join(' ')}]` : '[!PANEL]';
+  }
+
+  /** expand / nestedExpand → `<details>` (§1.5); where that cannot go, the old flattening (bold title, then the content). */
+  private expand(node: AdfNode): string {
+    const title = typeof node.attrs?.title === 'string' ? node.attrs.title.trim() : '';
+    const flatten = () => {
+      const body = this.blocks(node.content);
+      return (title ? `**${escapeText(title)}**\n\n${body}` : body).trim();
+    };
+    if (this.detailsDepth > 0) {
+      this.warn('expand nested: inside an expand, flattened');
+      return flatten();
+    }
+    if (!this.richOk) {
+      this.warn(`expand nested: inside ${this.where}, flattened`);
+      return flatten();
+    }
+    this.detailsDepth++;
+    let body: string;
+    try {
+      body = this.blocks(node.content);
+    } finally {
+      this.detailsDepth--;
+    }
+    const chars = Array.from(title.replace(/[<>\r\n]+/g, ' ').replace(/\s+/g, ' ').trim());
+    if (chars.length > SUMMARY_MAX) this.warn(`expand title cut: ${chars.length} characters to ${SUMMARY_MAX}`);
+    const summary = chars.slice(0, SUMMARY_MAX).join('').trim();
+    if (!body) return `<details>\n<summary>${summary}</summary>\n</details>`;
+    return `<details>\n<summary>${summary}</summary>\n\n${body}\n\n</details>`;
+  }
+
+  /** mediaSingle → `<figure>` with size, alignment and caption (§1.1); a bare image when there is nothing to say or it cannot go there. */
+  private mediaSingle(node: AdfNode): string {
+    const children = (node.content ?? []).filter((child) => child && typeof child === 'object');
+    const medias = children.filter((child) => child.type === 'media');
+    const caption = children.find((child) => child.type === 'caption');
+    if (medias.length !== 1) return this.blocks(children);
+    const image = this.media(medias[0].attrs ?? {});
+    let captionText = '';
+    if (caption) {
+      this.captionDepth++;
+      try {
+        captionText = this.block(caption).replace(/\s*\n\s*/g, ' ').trim();
+      } finally {
+        this.captionDepth--;
+      }
+    }
+    const href = this.mediaHref(medias[0]);
+    const linked = (): string => {
+      if (!href || !image.startsWith('![')) return image;
+      const target = this.link(href);
+      return target.kind === 'url' ? `[${image}](${hrefOf(target.href)})` : image;
+    };
+    const attrs = node.attrs ?? {};
+
+    const attributes: string[] = [];
+    const layout = typeof attrs.layout === 'string' ? attrs.layout : 'center';
+    const align = FIGURE_ALIGN[layout];
+    if (align === undefined) this.warn(`figure layout unknown: ${layout.slice(0, 30)}`);
+    const width = Number(attrs.width);
+    if (align !== 'wide' && align !== 'full' && Number.isFinite(width) && width > 0) {
+      if (attrs.widthType === 'pixel') {
+        const value = clampInt(width, FIGURE_WIDTH_MIN, FIGURE_WIDTH_MAX);
+        if (value !== Math.round(width)) this.warn(`figure width clamped: ${Math.round(width)} -> ${value}`);
+        attributes.push(`data-width="${value}"`);
+      } else if (width > 100) {
+        this.warn(`figure width over 100%: ${Math.round(width)} dropped`);
+      } else if (width < 100) {
+        const value = clampInt(width, FIGURE_PERCENT_MIN, 100);
+        if (value !== Math.round(width)) this.warn(`figure width clamped: ${Math.round(width)}% -> ${value}%`);
+        attributes.push(`data-percent="${value}"`);
+      }
+    }
+    if (align && align !== 'center') attributes.push(`data-align="${align}"`);
+
+    const fallback = [linked(), captionText].filter(Boolean).join('\n\n');
+    if (!image.startsWith('![') || this.profile !== 'page' || (attributes.length === 0 && !captionText)) return fallback;
+    if (!this.richOk) {
+      this.warn(`figure nested: inside ${this.where}, size and alignment dropped`);
+      return fallback;
+    }
+    if (href) this.warn('figure link dropped: the image link cannot be kept inside a figure');
+    return `<figure${attributes.length > 0 ? ` ${attributes.join(' ')}` : ''}>\n\n${image}${captionText ? `\n\n${captionText}` : ''}\n\n</figure>`;
   }
 
   private inContainer<T>(name: string, render: () => T): T {
@@ -527,8 +773,8 @@ class Renderer {
     const columns = (node.content ?? []).filter((child) => child && typeof child === 'object');
     if (columns.length === 0) return '';
     const stack = (list: AdfNode[]) => list.map((column) => this.blocks(column.content)).filter(Boolean).join('\n\n');
-    if (this.columnsDepth > 0 || this.cellDepth > 0 || this.containers.length > 0) {
-      const where = this.cellDepth > 0 ? 'a table cell' : this.containers.length > 0 ? `a ${this.containers[this.containers.length - 1]}` : 'another layout';
+    if (this.columnsDepth > 0 || this.cellDepth > 0 || this.containers.length > 0 || this.detailsDepth > 0) {
+      const where = this.cellDepth > 0 ? 'a table cell' : this.containers.length > 0 ? `a ${this.containers[this.containers.length - 1]}` : this.detailsDepth > 0 ? 'an expand' : 'another layout';
       this.warn(`layout nested: inside ${where}, columns stacked`);
       return stack(columns);
     }
@@ -607,9 +853,9 @@ class Renderer {
       grid.cells.every((placed) => placed.row === 0 || placed.cell.type !== 'tableHeader') &&
       grid.cells.every((placed) => isOneLine(placed.cell));
     if (plain) return this.gfmTable(rows);
-    if (this.containers.length > 0) {
-      // A `> ` or indent prefix would break the line-start rule of the tags.
-      this.warn(`table nested: inside a ${this.containers[this.containers.length - 1]}, flattened`);
+    if (this.containers.length > 0 || this.detailsDepth > 0) {
+      // A `> ` or indent prefix would break the line-start rule of the tags, and an expand cannot hold a rich table.
+      this.warn(`table nested: inside ${this.detailsDepth > 0 && this.containers.length === 0 ? 'an expand' : `a ${this.containers[this.containers.length - 1]}`}, flattened`);
       return this.gfmTable(rows);
     }
     for (const warning of colorWarnings) this.warn(warning);
@@ -648,6 +894,7 @@ class Renderer {
       (row.content ?? []).map((cell) => {
         const parts: string[] = [];
         this.cellDepth++;
+        this.gfmDepth++;
         try {
           for (const child of cell.content ?? []) {
             if (child.type === 'codeBlock') {
@@ -660,6 +907,7 @@ class Renderer {
           }
         } finally {
           this.cellDepth--;
+          this.gfmDepth--;
         }
         return parts
           .filter(Boolean)
@@ -694,14 +942,114 @@ class Renderer {
       this.warn('macro jira');
       return '';
     }
+    if (RICH_MACROS.has(key)) return this.richMacro(node, key);
     this.warn(`macro ${key}`);
     if (DROPPED_MACROS.has(key) || node.type !== 'bodiedExtension') return '';
     return this.blocks(node.content);
   }
 
+  /** toc, children/pagetree and contentbylabel → `<toc>`, `<children>`, `<pages-by-label>` (§1.4). */
+  private richMacro(node: AdfNode, key: string): string {
+    const open = (tag: string, attributes: string[]) => `<${tag}${attributes.length > 0 ? ` ${attributes.join(' ')}` : ''}>\n</${tag}>`;
+    const lost = (names: string[]) => {
+      for (const name of names) if (macroParam(node, name)) this.warn(`macro ${key}: ${name} lost`);
+    };
+    let tag: string;
+    let note: string;
+    const attributes: string[] = [];
+    if (key === 'toc') {
+      tag = 'toc';
+      note = 'Tabla de contenidos';
+      const level = Number(macroParam(node, 'maxLevel'));
+      if (Number.isFinite(level) && level >= 1) {
+        const value = clampInt(level, 1, TOC_LEVEL_MAX);
+        if (value !== Math.round(level)) this.warn(`macro toc: maxLevel ${Math.round(level)} cut to ${value}`);
+        attributes.push(`data-max-level="${value}"`);
+      }
+      const min = Number(macroParam(node, 'minLevel'));
+      if (Number.isFinite(min) && min > 1) this.warn(`macro toc: minLevel ${Math.round(min)} lost`);
+      lost(['include', 'exclude']);
+    } else if (key === 'contentbylabel') {
+      tag = 'pages-by-label';
+      const cql = macroParam(node, 'cql') ?? '';
+      const raw = macroParam(node, 'labels') ?? labelsOfCql(cql) ?? '';
+      const labels: string[] = [];
+      let and = /\band\b/i.test(cql) && (cql.match(/label\s*(?:=|in)/gi)?.length ?? 0) > 1;
+      if (/label\s*(?:!=|not\s+in)/i.test(cql)) this.warn('macro contentbylabel: label exclusion in the cql lost');
+      if (/\bspace\s*(?:=|in|\.key|!=|not)/i.test(cql)) this.warn('macro contentbylabel: space filter lost');
+      for (const name of raw.split(/[\s,]+/).filter(Boolean)) {
+        if (name.startsWith('-')) {
+          this.warn(`macro contentbylabel: exclusion dropped: ${name.slice(0, 40)}`);
+          continue;
+        }
+        if (name.startsWith('+')) and = true;
+        const normal = normalizeLabel(name.replace(/^\+/, ''));
+        if (!normal) {
+          this.warn(`macro contentbylabel: label dropped: ${name.slice(0, 40)}`);
+          continue;
+        }
+        if (!labels.includes(normal)) labels.push(normal);
+      }
+      if (and && labels.length > 1) this.warn('macro contentbylabel: AND between labels became any of them');
+      lost(['spaces', 'type', 'sort']);
+      if (labels.length > LABELS_MAX) {
+        this.warn(`macro contentbylabel: ${labels.length} labels, only the first ${LABELS_MAX} kept`);
+        labels.length = LABELS_MAX;
+      }
+      if (labels.length === 0) {
+        this.warn('macro contentbylabel: no labels, dropped');
+        return '';
+      }
+      note = `Páginas con las etiquetas: ${labels.join(', ')}`;
+      attributes.push(`data-labels="${labels.join(',')}"`);
+      const max = Number(macroParam(node, 'max'));
+      if (Number.isFinite(max) && max >= 1) {
+        const value = clampInt(max, 1, LABEL_LIMIT_MAX);
+        if (value !== Math.round(max)) this.warn(`macro contentbylabel: max ${Math.round(max)} cut to ${value}`);
+        if (value !== LABEL_LIMIT_DEFAULT) attributes.push(`data-limit="${value}"`);
+      }
+    } else {
+      tag = 'children';
+      note = 'Páginas hijas';
+      for (const name of ['page', 'root']) {
+        const target = macroParam(node, name);
+        if (target && target !== '@self') this.warn(`macro ${key}: ${name} ${target.slice(0, 30)} ignored, the current page is used`);
+      }
+      const depth = Number(macroParam(node, 'depth'));
+      const all = macroParam(node, 'all')?.toLowerCase() === 'true';
+      if (!all && Number.isFinite(depth) && depth > CHILDREN_DEPTH_MAX) this.warn(`macro ${key}: depth ${Math.round(depth)} cut to ${CHILDREN_DEPTH_MAX}`);
+      const value = all ? CHILDREN_DEPTH_MAX : Number.isFinite(depth) && depth >= 1 ? clampInt(depth, 1, CHILDREN_DEPTH_MAX) : key === 'pagetree' ? CHILDREN_DEPTH_MAX : 1;
+      if (value > 1) attributes.push(`data-depth="${value}"`);
+    }
+    if (this.cellDepth > 0 || !this.richOk) {
+      this.warn(`macro ${key} nested: inside ${this.cellDepth > 0 && this.gfmDepth === 0 && this.containers.length === 0 ? 'a table cell' : this.where}, written as text`);
+      return `*${note}*`;
+    }
+    return open(tag, attributes);
+  }
+
   // ---- media ----
 
+  /** The href of the `link` mark of a media node, or undefined. */
+  private mediaHref(node: AdfNode): string | undefined {
+    const href = (node.marks ?? []).find((mark) => mark?.type === 'link')?.attrs?.href;
+    return typeof href === 'string' && href.trim() ? href : undefined;
+  }
+
+  /** A media node; one with a link mark stays a linked image `[![name](attachment:…)](url)`. */
+  private linkedMedia(node: AdfNode): string {
+    const image = this.media(node.attrs ?? {});
+    const href = this.mediaHref(node);
+    if (!href || !image.startsWith('![')) return image;
+    const target = this.link(href);
+    return target.kind === 'url' ? `[${image}](${hrefOf(target.href)})` : image;
+  }
+
   media(attrs: Record<string, unknown>): string {
+    if (this.captionDepth > 0) {
+      this.warn('caption image dropped');
+      return '';
+    }
     const alt = typeof attrs.alt === 'string' ? attrs.alt.trim() : '';
     if (attrs.type === 'external') {
       const url = typeof attrs.url === 'string' ? attrs.url.trim() : '';
@@ -762,15 +1110,20 @@ class Renderer {
         return this.status(attrs);
       case 'inlineCard':
       case 'blockCard':
-      case 'embedCard':
         return this.card(attrs);
       case 'media':
       case 'mediaInline':
-        return this.media(attrs);
+        return this.linkedMedia(node);
       case 'extension':
       case 'inlineExtension':
       case 'bodiedExtension':
+        if (isRichMacro(node)) {
+          this.warn(`macro ${macroKeyOf(node)}: inside text, dropped`);
+          return '';
+        }
         return this.extension(node);
+      case 'embedCard':
+        return this.card(attrs, 'embed');
       case 'mediaSingle':
       case 'mediaGroup':
         return this.block(node);
@@ -822,6 +1175,17 @@ class Renderer {
     return `@${escapeText(shown || 'user')}`;
   }
 
+  /** A palette name for a text color or highlight mark; what cannot be mapped is dropped with a warning. */
+  private inlineColor(raw: unknown, map: typeof textColorOf): string | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const result = map(raw);
+    const shown = String(raw).slice(0, 60);
+    if (result.unrecognized) this.warn(`color unrecognized: ${shown}`);
+    else if (result.dropped) this.warn(`color dropped: ${shown}`);
+    else if (result.approximated && result.name) this.warn(`color approximated: ${shown} -> ${result.name}`);
+    return result.name;
+  }
+
   private text(node: AdfNode): string {
     const text = node.text ?? '';
     if (!text) return '';
@@ -850,6 +1214,11 @@ class Renderer {
     if (marks.has('em')) out = `*${out}*`;
     if (marks.has('strike')) out = `~~${out}~~`;
     if (href) out = `[${out}](${hrefOf(href)})`;
+    if (marks.has('underline')) out = `<u>${out}</u>`;
+    const color = this.inlineColor(marks.get('textColor')?.attrs?.color, textColorOf);
+    if (color) out = `<span data-color="${color}">${out}</span>`;
+    const highlight = this.inlineColor(marks.get('backgroundColor')?.attrs?.color, highlightOf);
+    if (highlight) out = `<mark data-color="${highlight}">${out}</mark>`;
     return lead + out + trail;
   }
 }

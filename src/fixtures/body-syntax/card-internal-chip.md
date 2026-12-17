@@ -1,0 +1,1 @@
+Ver [esa página](card:https://sophia.example.com/sophia/spaces/ENG/pages/22222222-2222-4222-8222-222222222222) y [la misma](card:https://sophia.example.com/sophia/spaces/ENG/pages/22222222-2222-4222-8222-222222222222).

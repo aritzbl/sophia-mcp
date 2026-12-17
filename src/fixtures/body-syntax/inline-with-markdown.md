@@ -1,0 +1,1 @@
+<mark data-color="yellow-light">ver [doc](https://example.com/doc) con @[Ana Prueba](user:11111111-1111-4111-8111-111111111111) estado [EN CURSO](status:green)</mark> y <span data-color="red-strong">**fuerte**</span>.
