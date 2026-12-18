@@ -35,6 +35,26 @@ export interface AdfContext {
   currentSpaceKey?: string;
   /** Confluence page id → its title, the text of a link card to that page (fetched by the importer). */
   pageTitles?: ReadonlyMap<string, string>;
+  /**
+   * Whether the page is the homepage of its Confluence space. `recently-updated` lists the pages below the page it sits
+   * on, which is the whole space only on the homepage; false adds a warning. undefined: not known, no warning.
+   */
+  isSpaceHome?: boolean;
+  /**
+   * Where the `include` and `excerpt-include` macros of the page point, by the raw value of their parameter (a title of
+   * the same space, or `SPACE:Title`). The converter is synchronous, so the importer resolves them first
+   * (see adfIncludeTargets); a macro whose target is missing here is dropped with a warning.
+   */
+  includeTargets?: ReadonlyMap<string, IncludeTarget>;
+}
+
+/** The page an include macro points to. */
+export interface IncludeTarget {
+  title: string;
+  /** A Sophia path (the space is in the migration mapping) or the Confluence URL. */
+  href: string;
+  /** href is a Sophia page: it stays an internal link, not a card. */
+  sophia: boolean;
 }
 
 export interface AdfResult {
@@ -77,11 +97,14 @@ const PANELS: Record<string, string> = {
   error: 'ERROR',
 };
 
-/** Macros that only make sense in Confluence: dropped (with a warning). */
-const DROPPED_MACROS = new Set(['recently-updated']);
+/** Macros that only make sense in Confluence: dropped (with a warning), even when they carry content. */
+const DROPPED_MACROS = new Set(['blog-posts', 'livesearch', 'listlabels', 'popular-labels', 'project-linker']);
 
-/** Macros Sophia has a block for (contract §1.4); they may arrive as extension, inlineExtension or bodiedExtension. */
-const RICH_MACROS = new Set(['toc', 'children', 'pagetree', 'contentbylabel']);
+/** Macros Sophia has a block for (batch 2 §1.4, batch 3 §1); they may arrive as extension, inlineExtension or bodiedExtension. */
+const RICH_MACROS = new Set(['toc', 'children', 'pagetree', 'contentbylabel', 'recently-updated', 'recently-updated-dashboard', 'contributors']);
+
+/** Macros that become a link to another page (batch 3 §4.1). */
+const INCLUDE_MACROS = new Set(['include', 'excerpt-include']);
 
 const FIGURE_ALIGN: Readonly<Record<string, string>> = {
   center: 'center', 'align-center': 'center', 'align-start': 'start', 'align-end': 'end', wide: 'wide', 'full-width': 'full', 'wrap-left': 'wrap-start', 'wrap-right': 'wrap-end',
@@ -97,6 +120,10 @@ const LABELS_MAX = 10;
 const LABEL_LIMIT_MAX = 50;
 const LABEL_LIMIT_DEFAULT = 10;
 const SUMMARY_MAX = 200;
+/** recent-pages and contributors (batch 3 §1): data-limit 1 to 50; Confluence's own defaults when the macro has none. */
+const RECENT_LIMIT_MAX = 50;
+const RECENT_LIMIT_DEFAULT = 15;
+const CONTRIBUTORS_LIMIT_DEFAULT = 10;
 
 const TITLE_LIMIT = 80;
 
@@ -943,6 +970,7 @@ class Renderer {
       return '';
     }
     if (RICH_MACROS.has(key)) return this.richMacro(node, key);
+    if (INCLUDE_MACROS.has(key)) return this.includeMacro(node, key);
     this.warn(`macro ${key}`);
     if (DROPPED_MACROS.has(key) || node.type !== 'bodiedExtension') return '';
     return this.blocks(node.content);
@@ -957,7 +985,35 @@ class Renderer {
     let tag: string;
     let note: string;
     const attributes: string[] = [];
-    if (key === 'toc') {
+    const dashboardLabels = key === 'recently-updated-dashboard' && !!macroParam(node, 'labels');
+    if (key === 'recently-updated' || (key === 'recently-updated-dashboard' && !dashboardLabels)) {
+      tag = 'recent-pages';
+      note = 'Páginas recientes';
+      const max = Number(macroParam(node, 'max'));
+      let value = RECENT_LIMIT_DEFAULT;
+      if (Number.isFinite(max) && max >= 1) {
+        value = clampInt(max, 1, RECENT_LIMIT_MAX);
+        if (value !== Math.round(max)) this.warn(`macro ${key}: max ${Math.round(max)} cut to ${value}`);
+      }
+      attributes.push(`data-limit="${value}"`);
+      this.recentFiltersLost(node, key, key === 'recently-updated');
+      if (key === 'recently-updated' && this.ctx.isSpaceHome === false) {
+        this.warn('macro recently-updated: not the space homepage, it lists the pages below this page');
+      }
+    } else if (key === 'contributors') {
+      tag = 'contributors';
+      note = 'Colaboradores';
+      const limit = Number(macroParam(node, 'limit'));
+      let value = CONTRIBUTORS_LIMIT_DEFAULT;
+      if (Number.isFinite(limit) && limit >= 1) {
+        value = clampInt(limit, 1, RECENT_LIMIT_MAX);
+        if (value !== Math.round(limit)) this.warn(`macro contributors: limit ${Math.round(limit)} cut to ${value}`);
+      }
+      attributes.push(`data-limit="${value}"`);
+      const scope = macroParam(node, 'scope');
+      if (scope && scope.toLowerCase() !== 'descendants') this.warn(`macro contributors: scope ${scope.slice(0, 30)} ignored, the page and the pages below it are counted`);
+      lost(['include', 'order', 'mode']);
+    } else if (key === 'toc') {
       tag = 'toc';
       note = 'Tabla de contenidos';
       const level = Number(macroParam(node, 'maxLevel'));
@@ -969,35 +1025,36 @@ class Renderer {
       const min = Number(macroParam(node, 'minLevel'));
       if (Number.isFinite(min) && min > 1) this.warn(`macro toc: minLevel ${Math.round(min)} lost`);
       lost(['include', 'exclude']);
-    } else if (key === 'contentbylabel') {
+    } else if (key === 'contentbylabel' || dashboardLabels) {
       tag = 'pages-by-label';
       const cql = macroParam(node, 'cql') ?? '';
       const raw = macroParam(node, 'labels') ?? labelsOfCql(cql) ?? '';
       const labels: string[] = [];
       let and = /\band\b/i.test(cql) && (cql.match(/label\s*(?:=|in)/gi)?.length ?? 0) > 1;
-      if (/label\s*(?:!=|not\s+in)/i.test(cql)) this.warn('macro contentbylabel: label exclusion in the cql lost');
-      if (/\bspace\s*(?:=|in|\.key|!=|not)/i.test(cql)) this.warn('macro contentbylabel: space filter lost');
+      if (/label\s*(?:!=|not\s+in)/i.test(cql)) this.warn(`macro ${key}: label exclusion in the cql lost`);
+      if (/\bspace\s*(?:=|in|\.key|!=|not)/i.test(cql)) this.warn(`macro ${key}: space filter lost`);
       for (const name of raw.split(/[\s,]+/).filter(Boolean)) {
         if (name.startsWith('-')) {
-          this.warn(`macro contentbylabel: exclusion dropped: ${name.slice(0, 40)}`);
+          this.warn(`macro ${key}: exclusion dropped: ${name.slice(0, 40)}`);
           continue;
         }
         if (name.startsWith('+')) and = true;
         const normal = normalizeLabel(name.replace(/^\+/, ''));
         if (!normal) {
-          this.warn(`macro contentbylabel: label dropped: ${name.slice(0, 40)}`);
+          this.warn(`macro ${key}: label dropped: ${name.slice(0, 40)}`);
           continue;
         }
         if (!labels.includes(normal)) labels.push(normal);
       }
-      if (and && labels.length > 1) this.warn('macro contentbylabel: AND between labels became any of them');
-      lost(['spaces', 'type', 'sort']);
+      if (and && labels.length > 1) this.warn(`macro ${key}: AND between labels became any of them`);
+      if (dashboardLabels) this.recentFiltersLost(node, key, false);
+      else lost(['spaces', 'type', 'sort']);
       if (labels.length > LABELS_MAX) {
-        this.warn(`macro contentbylabel: ${labels.length} labels, only the first ${LABELS_MAX} kept`);
+        this.warn(`macro ${key}: ${labels.length} labels, only the first ${LABELS_MAX} kept`);
         labels.length = LABELS_MAX;
       }
       if (labels.length === 0) {
-        this.warn('macro contentbylabel: no labels, dropped');
+        this.warn(`macro ${key}: no labels, dropped`);
         return '';
       }
       note = `Páginas con las etiquetas: ${labels.join(', ')}`;
@@ -1005,8 +1062,10 @@ class Renderer {
       const max = Number(macroParam(node, 'max'));
       if (Number.isFinite(max) && max >= 1) {
         const value = clampInt(max, 1, LABEL_LIMIT_MAX);
-        if (value !== Math.round(max)) this.warn(`macro contentbylabel: max ${Math.round(max)} cut to ${value}`);
-        if (value !== LABEL_LIMIT_DEFAULT) attributes.push(`data-limit="${value}"`);
+        if (value !== Math.round(max)) this.warn(`macro ${key}: max ${Math.round(max)} cut to ${value}`);
+        if (value !== LABEL_LIMIT_DEFAULT || dashboardLabels) attributes.push(`data-limit="${value}"`);
+      } else if (dashboardLabels) {
+        attributes.push(`data-limit="${LABEL_LIMIT_DEFAULT}"`);
       }
     } else {
       tag = 'children';
@@ -1026,6 +1085,35 @@ class Renderer {
       return `*${note}*`;
     }
     return open(tag, attributes);
+  }
+
+  /** The filters of recently-updated / recently-updated-dashboard that the block cannot keep: it lists the whole subtree, any author, pages only. */
+  private recentFiltersLost(node: AdfNode, key: string, withLabels: boolean): void {
+    for (const name of withLabels ? ['spaces', 'labels', 'users'] : ['spaces', 'users']) {
+      const value = macroParam(node, name);
+      if (value && value !== '@self' && value !== '@all') this.warn(`macro ${key}: ${name} filter lost`);
+    }
+    const types = (macroParam(node, 'types') ?? '').split(',').map((type) => type.trim().toLowerCase()).filter(Boolean);
+    if (types.some((type) => type !== 'page')) this.warn(`macro ${key}: types other than pages lost`);
+  }
+
+  /** include / excerpt-include → a link to the page they would show (§4.1): a block card alone, a chip inside a text. */
+  private includeMacro(node: AdfNode, key: string): string {
+    const raw = macroParam(node, '') ?? macroParam(node, 'page') ?? '';
+    if (!raw) {
+      this.warn(`macro ${key}: no page given, dropped`);
+      return '';
+    }
+    const target = this.ctx.includeTargets?.get(raw);
+    if (!target) {
+      this.warn(`macro ${key}: page not found: ${raw.slice(0, 60)}, dropped`);
+      return '';
+    }
+    this.warn(`macro ${key}: include became a link to "${target.title.slice(0, 60)}"`);
+    const label = escapeText(tokenLabel(target.title));
+    // Block card or chip is the card rule itself: a card alone in its paragraph is a block, anywhere else a chip.
+    if (target.sophia || this.captionDepth > 0) return `[${label}](${hrefOf(target.href)})`;
+    return `[${label}](card:${hrefOf(target.href)})`;
   }
 
   // ---- media ----
@@ -1247,6 +1335,26 @@ function parseAdf(doc: unknown): AdfNode | null {
     }
   }
   return doc && typeof doc === 'object' && !Array.isArray(doc) ? (doc as AdfNode) : null;
+}
+
+/**
+ * The pages the include and excerpt-include macros of a document point to, as the raw value of their parameter (a title of
+ * the same space, or `SPACE:Title`). The importer resolves them through Confluence before converting.
+ */
+export function adfIncludeTargets(doc: unknown): Set<string> {
+  const found = new Set<string>();
+  const visit = (node: AdfNode | undefined, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 200) return;
+    if (node.type === 'extension' || node.type === 'inlineExtension' || node.type === 'bodiedExtension') {
+      if (INCLUDE_MACROS.has(macroKeyOf(node))) {
+        const raw = macroParam(node, '') ?? macroParam(node, 'page');
+        if (raw) found.add(raw);
+      }
+    }
+    for (const child of node.content ?? []) visit(child, depth + 1);
+  };
+  visit(parseAdf(doc) ?? undefined, 0);
+  return found;
 }
 
 /** Every accountId mentioned in an ADF document (the people the import must be able to map); onlyWithoutText keeps those whose mention carries no name. */

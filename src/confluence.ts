@@ -390,6 +390,29 @@ export class ConfluenceClient {
     }
   }
 
+  /**
+   * The current page with exactly this title (case is ignored, as Confluence does) in a space, or undefined when the space
+   * or the page is not there. Read only: GET /spaces?keys= and GET /pages?space-id=&title=.
+   */
+  async findPageByTitle(spaceKey: string, title: string): Promise<{ id: string; title: string; spaceKey: string; url: string } | undefined> {
+    let space: CfSpace;
+    try {
+      space = await this.space(spaceKey);
+    } catch (error) {
+      if (error instanceof ConfluenceError) throw error;
+      return undefined;
+    }
+    const json = await this.get(this.url('v2', '/pages', { 'space-id': space.id, title, status: 'current', limit: 10 }));
+    const rows = Array.isArray(json.results) ? json.results.map(record) : [];
+    const found = rows.find((row) => text(row.title).toLowerCase() === title.toLowerCase());
+    if (!found) return undefined;
+    const id = text(found.id);
+    const base = str(record(json._links).base);
+    const webui = str(record(found._links).webui);
+    const site = [...this.siteOrigins].find((origin) => origin !== this.config.origin) ?? this.config.origin;
+    return { id, title: text(found.title), spaceKey: space.key, url: base && webui ? `${base}${webui}` : `${site}/wiki/spaces/${enc(space.key)}/pages/${enc(id)}` };
+  }
+
   private remember(id: string, title: string | null): void {
     if (this.titleCache.size >= TITLE_CACHE_MAX) this.titleCache.delete(this.titleCache.keys().next().value as string);
     this.titleCache.set(id, title);

@@ -322,15 +322,15 @@ describe('ADF macros and unknown nodes', () => {
     assert.deepEqual(result.warnings, []);
   });
 
-  it('recently-updated and unknown macros are dropped with a warning; a bodied one keeps its content', () => {
+  it('blog-posts and unknown macros are dropped with a warning; a bodied one keeps its content', () => {
     const result = md([
-      { type: 'extension', attrs: { extensionKey: 'recently-updated' } },
+      { type: 'extension', attrs: { extensionKey: 'blog-posts' } },
       { type: 'extension', attrs: { extensionKey: 'weird-macro' } },
       { type: 'bodiedExtension', attrs: { extensionKey: 'details' }, content: [p(t('dentro'))] },
-      { type: 'bodiedExtension', attrs: { extensionKey: 'recently-updated' }, content: [p(t('no'))] },
+      { type: 'bodiedExtension', attrs: { extensionKey: 'blog-posts' }, content: [p(t('no'))] },
     ]);
     assert.equal(result.markdown, 'dentro');
-    assert.deepEqual(result.warnings, ['macro recently-updated', 'macro weird-macro', 'macro details', 'macro recently-updated']);
+    assert.deepEqual(result.warnings, ['macro blog-posts', 'macro weird-macro', 'macro details', 'macro blog-posts']);
   });
 
   it('unknown nodes become their text and a warning; unknown marks are ignored', () => {

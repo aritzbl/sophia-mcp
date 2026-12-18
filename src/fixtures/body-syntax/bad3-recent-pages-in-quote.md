@@ -1,0 +1,2 @@
+> <recent-pages>
+> </recent-pages>

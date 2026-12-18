@@ -282,9 +282,9 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     confluenceSeen = [];
   });
 
-  it('registers the four tools', async () => {
+  it('registers the five tools', async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['confluence_feature_scan', 'confluence_inventory', 'confluence_preview', 'import_confluence_page']);
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['confluence_feature_scan', 'confluence_inventory', 'confluence_preview', 'import_confluence_page', 'import_reconvert_page']);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 80);
   });
 
@@ -324,7 +324,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const result = await call('confluence_preview', { page_id: '100', version: 3, mapping_path: mappingPath });
     assert.match(result.text, /"Runbook 3" · page 100 · version 3/);
     assert.match(result.text, new RegExp(`\\[self\\]\\(/sophia/spaces/ENGX/pages/${importId('confluence_page', '100')}\\)`));
-    assert.match(result.text, /Warnings: macro recently-updated ×1/);
+    assert.match(result.text, /Warnings: none/);
+    assert.match(result.text, /<recent-pages data-limit="15">\n<\/recent-pages>/);
     const two = await call('confluence_preview', { page_id: '100', version: 2, mapping_path: mappingPath });
     assert.match(two.text, new RegExp(`@\\[Bo\\]\\(user:${U2}\\)`));
     assert.match(two.text, new RegExp(`!\\[diagram\\.png\\]\\(attachment:${importId('confluence_attachment', 'att1')}\\)`));
@@ -366,7 +367,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     ]);
     assert.equal(sent[0].body, 'Hello');
     assert.equal(sent[1].body, `See @[Bo](user:${U2})\n\n![diagram.png](attachment:${importId('confluence_attachment', 'att1')})`);
-    assert.equal(sent[2].body, `[self](/sophia/spaces/ENGX/pages/${pageId})`);
+    // the homepage of ENG (100) carries the recent-pages block, with no warning
+    assert.equal(sent[2].body, `[self](/sophia/spaces/ENGX/pages/${pageId})\n\n<recent-pages data-limit="15">\n</recent-pages>`);
 
     // the file: downloaded with the Confluence credentials, uploaded by its uploader on its date
     const download = confluenceSeen.find((s) => s.url === '/wiki/rest/api/content/100/child/attachment/att1/download');
@@ -390,7 +392,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     assert.match(result.text, /versions: 3 imported, 0 already there/);
     assert.match(result.text, /files: 1 imported, 0 already there/);
     assert.match(result.text, /comments: 3 imported, 0 already there/);
-    assert.match(result.text, /warnings: macro recently-updated ×1/);
+    assert.ok(!/macro recently-updated/.test(result.text), 'no warning for the list on the homepage');
     assert.ok(confluenceSeen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 
