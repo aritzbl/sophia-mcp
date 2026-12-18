@@ -129,6 +129,18 @@ export function describeError(error: unknown): string {
         .join('; ');
       return `Conflict (409): this page cannot be purged and nothing was deleted: ${message}${why ? ` (${why})` : ''}. Only pages whose whole subtree came from the import (no version, comment or file made in Sophia) can be purged.`;
     }
+    case 'IMPORT_PAGE_NOT_RECONVERTIBLE': {
+      const reason = String(error.details.reason ?? '');
+      const why =
+        reason === 'edited_in_sophia'
+          ? 'somebody saved a version of this page in Sophia after the import, so converting it again would overwrite their work'
+          : reason === 'page_not_imported'
+            ? 'this page was not created by the Confluence import (it was made in Sophia, or by another import), so it has no Confluence original to convert again'
+            : message;
+      return `Conflict (409): this page cannot be converted again and nothing was changed: ${why}. Only pages that came from the import and were never edited in Sophia can be re-converted${
+        reason === 'edited_in_sophia' ? '; if those edits can be lost, import_purge_page and import_confluence_page bring it back from Confluence' : ''
+      }.`;
+    }
     case 'ATTACHMENT_NOT_IMAGE':
       return `That file is not an image Sophia can show (400): ${message}. A cover or icon must be a png, jpeg, gif, webp or svg attachment of the same page.`;
     case 'IMPORT_ID_TAKEN':

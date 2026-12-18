@@ -389,6 +389,15 @@ export class Sophia {
     return this.api.put<ImportArchived>(`/import/pages/${enc(pageId)}/archive`, { archivedByUserId, archivedAt });
   }
 
+  /**
+   * Replaces the title and body of EVERY version of an imported page (oldest first, one entry per version, the current one
+   * last), keeping authors, dates and everything else. Only for pages that came from the import and were never saved in
+   * Sophia (IMPORT_PAGE_NOT_RECONVERTIBLE, 409, says which of the two is not true). Idempotent.
+   */
+  importReconvertBodies(pageId: string, versions: { title: string; body: string }[]) {
+    return this.api.put<{ page: { id: string; version: number }; changedVersions: number[] }>(`/import/pages/${enc(pageId)}/bodies`, { versions });
+  }
+
   /** Deletes an imported page and its whole subtree (only when all of it came from the import). */
   importPurge(pageId: string) {
     return this.api.post<{ pages: number; versions: number; comments: number; attachments: number }>(

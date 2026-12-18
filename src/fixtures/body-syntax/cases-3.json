@@ -1,0 +1,625 @@
+{
+  "_doc": "Shared test vectors for the batch-3 body syntax (contract: nexo/sophia-paridad-tanda3.md sections 1 and 5): the blocks recent-pages and contributors. Copy the new files (3-*.md, bad3-*.md and this cases-3.json) unchanged into sophia-api, sophia-web and sophia-mcp next to the batch-2 ones; the batch-1 and batch-2 files and cases.json / cases-2.json are untouched. All fields keep the meaning they have in the _doc of cases-2.json ('result' is 'blocks' | 'text'; 'blocks' lists ALL rich blocks of the file in document order, a container before its content; plainTextIncludes / plainTextExcludes). Both blocks follow exactly the grammar of toc and children (batch 2 section 1.4, B1, B4, B6, B7, B10, B19): no content, opening and closing tag alone on two consecutive lines, only data-limit in double quotes, an integer 1-50 without sign, unit or leading zero, lowercase tag names, allowed at the top level, in columns and in details, literal text inside a table cell (the table is then the only block and the raw tag stays in the plain text, as with children-in-cell.md), never read inside a quote, nothing recognised inside a code fence. Files 3-* are valid; bad3-* become text ('text' = no block recognised and the raw first line stays in the plain text; a leading '> ' of that line is ignored; every text case carries plainTextIncludes with that raw first line). Valid cases carry plainTextExcludes with the tag strings (the plain text of both blocks is empty). Debatable cases follow batch 2's rule for children/toc exactly: a tag in a table cell is a table plus literal text (not 'text'); a tag in a quote is text; a blank line between the tags is text; self-closing is text. Blocks inside a column use in: \"column\", as in batch 2.",
+  "cases": [
+    {
+      "file": "3-recent-pages-default.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 10
+        }
+      ],
+      "note": "default limit 10",
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>"
+      ]
+    },
+    {
+      "file": "3-recent-pages-limit.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 25
+        }
+      ],
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>"
+      ]
+    },
+    {
+      "file": "3-recent-pages-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 1
+        },
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 50
+        }
+      ],
+      "note": "limits 1 and 50 are the bounds",
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>"
+      ]
+    },
+    {
+      "file": "3-recent-pages-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "recent-pages",
+          "in": "column",
+          "limit": 5
+        }
+      ],
+      "note": "\"in\" is \"columns\" as written in contract section 5 (batch 2 wrote \"column\" for the container of its blocks)",
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>"
+      ]
+    },
+    {
+      "file": "3-recent-pages-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Lista",
+          "childKinds": [
+            "recent-pages"
+          ]
+        },
+        {
+          "type": "recent-pages",
+          "in": "details",
+          "limit": 10
+        }
+      ],
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>",
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "3-recent-pages-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "note": "inside a table cell the tags are literal text (contract section 1); same shape as batch 2 children-in-cell: the table is the only block, the tag stays in the plain text",
+      "plainTextExcludes": [],
+      "plainTextIncludes": [
+        "<recent-pages"
+      ]
+    },
+    {
+      "file": "3-recent-pages-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "inside a code fence nothing is recognised (batch 2 amendment A1)",
+      "plainTextExcludes": []
+    },
+    {
+      "file": "bad3-recent-pages-self-closing.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5\" />"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-self-closing-bare.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages/>"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-with-content.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages>"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-blank-between.md",
+      "result": "text",
+      "note": "the tags must sit on two consecutive lines (batch 2 B6, same as children and toc)",
+      "plainTextIncludes": [
+        "<recent-pages>"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-in-quote.md",
+      "result": "text",
+      "note": "never read inside a quote (batch 2 rule for toc and children); a leading \"> \" of the first line is ignored",
+      "plainTextIncludes": [
+        "<recent-pages>"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-attr-unknown.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-max=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-attr-unknown-extra.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5\" data-depth=\"2\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-attr-duplicate.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5\" data-limit=\"6\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-0.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"0\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-51.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"51\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-leading-zero.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"05\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-sign.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"+5\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-unit.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5px\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-limit-empty.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-single-quotes.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit='5'>"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-uppercase.md",
+      "result": "text",
+      "note": "tag names are lowercase (C2)",
+      "plainTextIncludes": [
+        "<RECENT-PAGES data-limit=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-missing-close.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-recent-pages-tag-not-alone.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<recent-pages data-limit=\"5\"> hola"
+      ]
+    },
+    {
+      "file": "3-contributors-default.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 10
+        }
+      ],
+      "note": "default limit 10",
+      "plainTextExcludes": [
+        "<contributors",
+        "</contributors>"
+      ]
+    },
+    {
+      "file": "3-contributors-limit.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 25
+        }
+      ],
+      "plainTextExcludes": [
+        "<contributors",
+        "</contributors>"
+      ]
+    },
+    {
+      "file": "3-contributors-bounds.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 1
+        },
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 50
+        }
+      ],
+      "note": "limits 1 and 50 are the bounds",
+      "plainTextExcludes": [
+        "<contributors",
+        "</contributors>"
+      ]
+    },
+    {
+      "file": "3-contributors-in-columns.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "contributors",
+          "in": "column",
+          "limit": 5
+        }
+      ],
+      "note": "\"in\" is \"columns\" as written in contract section 5 (batch 2 wrote \"column\" for the container of its blocks)",
+      "plainTextExcludes": [
+        "<contributors",
+        "</contributors>"
+      ]
+    },
+    {
+      "file": "3-contributors-in-details.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Lista",
+          "childKinds": [
+            "contributors"
+          ]
+        },
+        {
+          "type": "contributors",
+          "in": "details",
+          "limit": 10
+        }
+      ],
+      "plainTextExcludes": [
+        "<contributors",
+        "</contributors>",
+        "<details",
+        "<summary",
+        "</details>"
+      ]
+    },
+    {
+      "file": "3-contributors-in-cell.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "table",
+          "in": "top",
+          "grid": [
+            1,
+            1
+          ],
+          "headerCells": 0
+        }
+      ],
+      "note": "inside a table cell the tags are literal text (contract section 1); same shape as batch 2 children-in-cell: the table is the only block, the tag stays in the plain text",
+      "plainTextExcludes": [],
+      "plainTextIncludes": [
+        "<contributors"
+      ]
+    },
+    {
+      "file": "3-contributors-code-fence.md",
+      "result": "blocks",
+      "blocks": [],
+      "note": "inside a code fence nothing is recognised (batch 2 amendment A1)",
+      "plainTextExcludes": []
+    },
+    {
+      "file": "bad3-contributors-self-closing.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5\" />"
+      ]
+    },
+    {
+      "file": "bad3-contributors-self-closing-bare.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors/>"
+      ]
+    },
+    {
+      "file": "bad3-contributors-with-content.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors>"
+      ]
+    },
+    {
+      "file": "bad3-contributors-blank-between.md",
+      "result": "text",
+      "note": "the tags must sit on two consecutive lines (batch 2 B6, same as children and toc)",
+      "plainTextIncludes": [
+        "<contributors>"
+      ]
+    },
+    {
+      "file": "bad3-contributors-in-quote.md",
+      "result": "text",
+      "note": "never read inside a quote (batch 2 rule for toc and children); a leading \"> \" of the first line is ignored",
+      "plainTextIncludes": [
+        "<contributors>"
+      ]
+    },
+    {
+      "file": "bad3-contributors-attr-unknown.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-max=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-attr-unknown-extra.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5\" data-depth=\"2\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-attr-duplicate.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5\" data-limit=\"6\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-0.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"0\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-51.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"51\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-leading-zero.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"05\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-sign.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"+5\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-unit.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5px\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-limit-empty.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-single-quotes.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit='5'>"
+      ]
+    },
+    {
+      "file": "bad3-contributors-uppercase.md",
+      "result": "text",
+      "note": "tag names are lowercase (C2)",
+      "plainTextIncludes": [
+        "<CONTRIBUTORS data-limit=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-missing-close.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5\">"
+      ]
+    },
+    {
+      "file": "bad3-contributors-tag-not-alone.md",
+      "result": "text",
+      "plainTextIncludes": [
+        "<contributors data-limit=\"5\"> hola"
+      ]
+    },
+    {
+      "file": "3-both.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 3
+        },
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 10
+        }
+      ],
+      "note": "both blocks in one file",
+      "plainTextExcludes": [
+        "<recent-pages",
+        "</recent-pages>",
+        "<contributors",
+        "</contributors>"
+      ]
+    },
+    {
+      "file": "3-page-batch3-mixed.md",
+      "result": "blocks",
+      "blocks": [
+        {
+          "type": "toc",
+          "in": "top",
+          "maxLevel": 2
+        },
+        {
+          "type": "recent-pages",
+          "in": "top",
+          "limit": 5
+        },
+        {
+          "type": "columns",
+          "in": "top",
+          "count": 2
+        },
+        {
+          "type": "children",
+          "in": "column",
+          "depth": 2
+        },
+        {
+          "type": "contributors",
+          "in": "column",
+          "limit": 8
+        },
+        {
+          "type": "details",
+          "in": "top",
+          "summary": "Por etiqueta",
+          "childKinds": [
+            "pages-by-label",
+            "recent-pages"
+          ]
+        },
+        {
+          "type": "pages-by-label",
+          "in": "details",
+          "labels": [
+            "backend",
+            "argocd"
+          ],
+          "limit": 5
+        },
+        {
+          "type": "recent-pages",
+          "in": "details",
+          "limit": 10
+        },
+        {
+          "type": "contributors",
+          "in": "top",
+          "limit": 10
+        }
+      ],
+      "note": "a page that uses both batch 3 blocks together with the batch 2 blocks toc, children, pages-by-label, columns and details",
+      "plainTextExcludes": [
+        "<toc",
+        "</toc>",
+        "<children",
+        "</children>",
+        "<pages-by-label",
+        "</pages-by-label>",
+        "<columns",
+        "<column>",
+        "</column>",
+        "</columns>",
+        "<details",
+        "<summary",
+        "</details>",
+        "<recent-pages",
+        "</recent-pages>",
+        "<contributors",
+        "</contributors>"
+      ],
+      "plainTextIncludes": [
+        "Inicio del espacio",
+        "Recientes",
+        "Hijas",
+        "Colaboradores",
+        "Por etiqueta",
+        "Autores"
+      ]
+    }
+  ]
+}

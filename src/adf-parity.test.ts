@@ -38,7 +38,7 @@ const convert = (...nodes: unknown[]) => adfToMarkdown(doc(...nodes), ctx);
 
 const COLORS = new Set(PALETTE_NAMES);
 const STATUS = new Set(['neutral', 'purple', 'blue', 'red', 'yellow', 'green']);
-const STRAY_TAG = /^[\s>]*<\/?(table|tr|th|td|columns|column|figure|block|details|summary|toc|children|pages-by-label)\b/;
+const STRAY_TAG = /^[\s>]*<\/?(table|tr|th|td|columns|column|figure|block|details|summary|toc|children|pages-by-label|recent-pages|contributors)\b/;
 const TEXT_COLORS = new Set(TEXT_COLOR_NAMES);
 const HIGHLIGHTS = new Set(HIGHLIGHT_NAMES);
 const int = (text: string) => Number.parseInt(text, 10);
@@ -90,7 +90,7 @@ function validateLines(lines: string[], allowed: Allowed, errors: string[]): voi
     } else if (line.startsWith('<details')) {
       if (!allowed.details) errors.push('details where they are not allowed');
       i = validateDetails(lines, i, allowed, errors);
-    } else if (/^<(toc|children|pages-by-label)\b/.test(line)) {
+    } else if (/^<(toc|children|pages-by-label|recent-pages|contributors)\b/.test(line)) {
       // Where a macro block is not allowed (a table cell) its tags are plain text (B6): the converter must not write it, the tests check that.
       i = allowed.macros ? validateMacro(lines, i, errors) : i + 1;
     } else if (/^> \[!PANEL/.test(line)) {
@@ -159,7 +159,7 @@ function validateBlock(lines: string[], start: number, errors: string[]): number
   const read = readContent(lines, start, '</block>', errors);
   if (!read) return lines.length;
   if (read.content.length === 0) errors.push('empty block');
-  for (const line of read.content) if (/^\s*([-+>|]|\d+[.)] |```|~~~)/.test(line) || /^\s*<\/?(block|figure|details|table|columns|toc|children)/.test(line)) errors.push(`block holds more than paragraphs and headings: ${line}`);
+  for (const line of read.content) if (/^\s*([-+>|]|\d+[.)] |```|~~~)/.test(line) || /^\s*<\/?(block|figure|details|table|columns|toc|children|pages-by-label|recent-pages|contributors)/.test(line)) errors.push(`block holds more than paragraphs and headings: ${line}`);
   richBlocks++;
   return read.next;
 }
@@ -168,8 +168,10 @@ function validateMacro(lines: string[], start: number, errors: string[]): number
   const toc = /^<toc(?: data-max-level="([1-6])")?>$/.exec(lines[start]);
   const children = /^<children(?: data-depth="([1-3])")?>$/.exec(lines[start]);
   const byLabel = /^<pages-by-label data-labels="([a-z0-9._,-]+)"(?: data-limit="(\d+)")?>$/.exec(lines[start]);
-  const closing = toc ? '</toc>' : children ? '</children>' : '</pages-by-label>';
-  if (!toc && !children && !byLabel) errors.push(`bad macro tag: ${lines[start]}`);
+  const recent = /^<(recent-pages|contributors)(?: data-limit="([1-9]\d*)")?>$/.exec(lines[start]);
+  const closing = toc ? '</toc>' : children ? '</children>' : recent ? `</${recent[1]}>` : '</pages-by-label>';
+  if (!toc && !children && !byLabel && !recent) errors.push(`bad macro tag: ${lines[start]}`);
+  if (recent?.[2] !== undefined && int(recent[2]) > 50) errors.push('bad data-limit');
   if (byLabel) {
     const labels = byLabel[1].split(',');
     if (labels.length < 1 || labels.length > 10 || labels.some((label) => !/^[a-z0-9][a-z0-9._-]*$/.test(label))) errors.push(`bad labels: ${byLabel[1]}`);
@@ -997,7 +999,7 @@ describe('ADF macros toc, children, pagetree and contentbylabel (contract §1.4,
     const result = convert2(heading(2, t('Titulo '), ext('inlineExtension', 'toc')));
     assert.equal(result.markdown, '## Titulo');
     assert.deepEqual(result.warnings.map(warningKind), ['macro toc']);
-    assert.deepEqual(convert2(ext('extension', 'recently-updated')).warnings, ['macro recently-updated']);
+    assert.deepEqual(convert2(ext('extension', 'blog-posts')).warnings, ['macro blog-posts']);
   });
 });
 
@@ -1143,7 +1145,7 @@ function mergeParsed(into: Parsed, from: Parsed): void {
   into.panels.push(...from.panels);
 }
 
-const RICH_TAG = /^<(figure|block|details|toc|children|pages-by-label|table|columns)\b/;
+const RICH_TAG = /^<(figure|block|details|toc|children|pages-by-label|recent-pages|contributors|table|columns)\b/;
 const LABEL_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 const ALIGNS = ['center', 'start', 'end', 'wide', 'full', 'wrap-start', 'wrap-end'];
 const ICON_HOSTS: [string, string[]][] = [
@@ -1402,12 +1404,14 @@ function parseBlocks(lines: string[], where: Where, out: Parsed): string[] {
   return kinds;
 }
 
+const MACRO_BLOCKS = ['toc', 'children', 'pages-by-label', 'recent-pages', 'contributors'];
+
 /** One rich block at `start`. Null: the tag is plain text where it sits (the following lines are read as usual). */
 function tryBlock(lines: string[], start: number, name: string, where: Where, out: Parsed): { kind: string; next: number } | null {
   const close = findClose(lines, start, name);
-  const literalTo = name === 'toc' || name === 'children' || name === 'pages-by-label' ? start + 2 : close >= 0 ? close + 1 : start + 1;
+  const literalTo = MACRO_BLOCKS.includes(name) ? start + 2 : close >= 0 ? close + 1 : start + 1;
   const text = (): { kind: string; next: number } => ({ kind: 'paragraph', next: Math.min(literalTo, lines.length) });
-  if (['toc', 'children', 'pages-by-label'].includes(name) && where === 'cell') return text();
+  if (MACRO_BLOCKS.includes(name) && where === 'cell') return text();
   const sub = emptyParsed();
   try {
     const result = readBlock(lines, start, name, close, where, sub);
@@ -1422,14 +1426,18 @@ function tryBlock(lines: string[], start: number, name: string, where: Where, ou
 
 function readBlock(lines: string[], start: number, name: string, close: number, where: Where, sub: Parsed): { kind: string; next: number } | null {
   const head = lines[start];
-  if (name === 'toc' || name === 'children' || name === 'pages-by-label') {
-    const spec: Record<string, string[]> = { toc: ['data-max-level'], children: ['data-depth'], 'pages-by-label': ['data-labels', 'data-limit'] };
+  if (MACRO_BLOCKS.includes(name)) {
+    const spec: Record<string, string[]> = { toc: ['data-max-level'], children: ['data-depth'], 'pages-by-label': ['data-labels', 'data-limit'], 'recent-pages': ['data-limit'], contributors: ['data-limit'] };
     const attrs = readAttrs(head, name, spec[name]);
     if (!attrs || lines[start + 1] !== `</${name}>`) return null;
     if (name === 'toc') {
       const level = intIn(attrs.get('data-max-level'), 1, 6);
       if (level === undefined) return null;
       sub.blocks.push({ type: 'toc', in: where, maxLevel: level ?? 3 });
+    } else if (name === 'recent-pages' || name === 'contributors') {
+      const limit = intIn(attrs.get('data-limit'), 1, 50);
+      if (limit === undefined) return null;
+      sub.blocks.push({ type: name, in: where, limit: limit ?? 10 });
     } else if (name === 'children') {
       const depth = intIn(attrs.get('data-depth'), 1, 3);
       if (depth === undefined) return null;
@@ -1777,5 +1785,221 @@ describe('ADF batch 2 review fixes', () => {
 
   it('9. the purple highlight is #dfd8fd', () => {
     assert.deepEqual(highlightOf('#dfd8fd'), { name: 'purple-light' });
+  });
+});
+
+// ------------------------------------------------------------- batch 3 ----
+// recent-pages, contributors and the include macros (contract nexo/sophia-paridad-tanda3.md §1, §4.1, §5).
+
+describe('shared batch 3 fixtures (nexo/sophia-body-fixtures, copied unchanged)', () => {
+  interface Case3 {
+    file: string;
+    result: 'blocks' | 'text';
+    blocks?: Item[];
+    plainTextIncludes?: string[];
+  }
+  const dir = new URL('../src/fixtures/body-syntax/', import.meta.url);
+  const cases3 = (JSON.parse(readFileSync(new URL('cases-3.json', dir), 'utf8')) as { cases: Case3[] }).cases;
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value)) as unknown;
+
+  it('has the cases (every 3-* and bad3-* file)', () => {
+    assert.equal(cases3.length, 52);
+    const files = new Set(cases3.map((entry) => entry.file));
+    assert.equal(files.size, cases3.length);
+  });
+
+  for (const expected of cases3) {
+    it(`${expected.file}: ${expected.result}`, () => {
+      const markdown = readFileSync(new URL(expected.file, dir), 'utf8').replace(/\r\n/g, '\n').replace(/\n$/, '');
+      const { result, parsed } = parseBody(markdown);
+      assert.notEqual(result, 'rejected');
+      const own = (list: Item[]) => list.filter((block) => block.type === 'recent-pages' || block.type === 'contributors');
+      assert.deepEqual(plain(own(parsed.blocks)), plain(own(expected.blocks ?? [])));
+      const rich = (list: Item[]) => list.filter((block) => block.type === 'table' || block.type === 'columns');
+      const wantRich = rich(expected.blocks ?? []);
+      assert.equal(rich(parsed.blocks).length, wantRich.length);
+      wantRich.forEach((block, index) => {
+        for (const [key, value] of Object.entries(block)) assert.deepEqual(plain(rich(parsed.blocks)[index][key]), value, `${block.type}.${key}`);
+      });
+      if (expected.result === 'text') {
+        assert.equal(result, 'text');
+        for (const line of expected.plainTextIncludes ?? []) assert.ok(markdown.includes(line.replace(/^> /, '')), line);
+      }
+      // the converter's own validator agrees: what the fixtures call a block parses, a text case is not a macro block
+      const errors = (() => {
+        richBlocks = 0;
+        return validateBody(markdown);
+      })();
+      if (expected.result === 'blocks' && !/<table|<columns/.test(markdown)) assert.deepEqual(errors, []);
+    });
+  }
+});
+
+describe('ADF recently-updated, recently-updated-dashboard and contributors (contract batch 3 §4.1)', () => {
+  const kinds = (warnings: string[]) => warnings.map(warningKind);
+  const read = (markdown: string) => {
+    const { parsed } = parseBody(markdown);
+    return parsed.blocks.map((block) => `${block.type}:${block.in}:${block.limit ?? ''}`);
+  };
+
+  it('recently-updated with the real parameters of the space homes', () => {
+    const wide = convert2(ext('extension', 'recently-updated', { types: 'page,whiteboard,database,blog', max: '10', theme: 'concise', hideHeading: 'true' }));
+    assert.equal(wide.markdown, '<recent-pages data-limit="10">\n</recent-pages>');
+    assert.deepEqual(wide.warnings, ['macro recently-updated: types other than pages lost']);
+    const pages = convert2(ext('extension', 'recently-updated', { types: 'page', max: '10', hideHeading: 'true' }));
+    assert.equal(pages.markdown, '<recent-pages data-limit="10">\n</recent-pages>');
+    assert.deepEqual(pages.warnings, []);
+    assert.equal(convert2(ext('extension', 'recently-updated', {})).markdown, '<recent-pages data-limit="15">\n</recent-pages>');
+    assert.equal(convert2(ext('extension', 'recently-updated', { max: '5' })).markdown, '<recent-pages data-limit="5">\n</recent-pages>');
+    for (const result of [wide, pages]) assert.deepEqual(validateBody(result.markdown), []);
+  });
+
+  it('max is clamped to 1-50 with a warning; a max that is not a number or is below 1 is the default', () => {
+    const big = convert2(ext('extension', 'recently-updated', { max: '99' }));
+    assert.equal(big.markdown, '<recent-pages data-limit="50">\n</recent-pages>');
+    assert.deepEqual(big.warnings, ['macro recently-updated: max 99 cut to 50']);
+    assert.match(convert2(ext('extension', 'recently-updated', { max: '0' })).markdown, /data-limit="15"/);
+    assert.match(convert2(ext('extension', 'recently-updated', { max: 'many' })).markdown, /data-limit="15"/);
+    assert.match(convert2(ext('extension', 'recently-updated', { max: '1' })).markdown, /data-limit="1"/);
+  });
+
+  it('spaces, labels and users narrow the list in Confluence: they warn; @self does not', () => {
+    const narrowed = convert2(ext('extension', 'recently-updated', { spaces: 'HTC', labels: 'backend', users: 'acc1' }));
+    assert.deepEqual(narrowed.warnings, ['macro recently-updated: spaces filter lost', 'macro recently-updated: labels filter lost', 'macro recently-updated: users filter lost']);
+    assert.deepEqual(convert2(ext('extension', 'recently-updated', { spaces: '@self', users: '' })).warnings, []);
+  });
+
+  it('warns when the page is not the homepage of its space, and only then', () => {
+    const notHome = adfToMarkdown(doc(ext('extension', 'recently-updated')), { ...ctx2, isSpaceHome: false });
+    assert.deepEqual(notHome.warnings, ['macro recently-updated: not the space homepage, it lists the pages below this page']);
+    assert.equal(notHome.markdown, '<recent-pages data-limit="15">\n</recent-pages>');
+    assert.deepEqual(adfToMarkdown(doc(ext('extension', 'recently-updated')), { ...ctx2, isSpaceHome: true }).warnings, []);
+    assert.deepEqual(adfToMarkdown(doc(ext('extension', 'recently-updated')), ctx2).warnings, []);
+  });
+
+  it('it also works as an inline macro, inside a layout column and inside an expand', () => {
+    const inline = convert2(p(t('Antes '), ext('inlineExtension', 'recently-updated', { max: '10' }), t(' despues')));
+    assert.equal(inline.markdown, 'Antes\n\n<recent-pages data-limit="10">\n</recent-pages>\n\ndespues');
+    const inColumn = convert2(section(column(50, p(t('Hola'))), column(50, ext('extension', 'recently-updated', { max: '10', hideHeading: 'true' }))));
+    assert.deepEqual(validateBody(inColumn.markdown), []);
+    assert.deepEqual(read(inColumn.markdown), ['columns:top:', 'recent-pages:column:10']);
+    const inExpand = convert2(expandOf('Reciente', ext('extension', 'recently-updated', { max: '5' })));
+    assert.deepEqual(validateBody(inExpand.markdown), []);
+    assert.deepEqual(read(inExpand.markdown), ['details:top:', 'recent-pages:details:5']);
+    const both = convert2(
+      section(column(50, p(t('Hola'))), column(50, expandOf('Reciente', ext('extension', 'recently-updated', { max: '5' })), ext('extension', 'contributors', { limit: '3' }))),
+    );
+    assert.deepEqual(validateBody(both.markdown), []);
+    assert.ok(read(both.markdown).includes('contributors:column:3'), both.markdown);
+    assert.ok(read(both.markdown).some((entry) => entry.startsWith('recent-pages:')), both.markdown);
+  });
+
+  it('inside a table cell, a quote, a panel or a list item it becomes a text note, like children', () => {
+    const cell = convert2(table({}, tr(td({}, ext('extension', 'recently-updated')), td({}, ext('extension', 'contributors')))));
+    assert.ok(!/<recent-pages|<contributors/.test(cell.markdown), cell.markdown);
+    assert.match(cell.markdown, /\*Páginas recientes\*/);
+    assert.match(cell.markdown, /\*Colaboradores\*/);
+    assert.deepEqual(kinds(cell.warnings), ['macro recently-updated nested', 'macro contributors nested']);
+    const panel = convert2(panelOf({ panelType: 'note' }, ext('extension', 'contributors')));
+    assert.equal(panel.markdown, '> [!NOTE]\n> *Colaboradores*');
+    assert.deepEqual(kinds(panel.warnings), ['macro contributors nested']);
+  });
+
+  it('recently-updated-dashboard: labels become pages-by-label (batch 2 rules), without labels it is recent-pages', () => {
+    const labelled = convert2(ext('extension', 'recently-updated-dashboard', { types: 'page', showProfilePic: 'true', spaces: 'HTC', users: '', labels: 'backend' }));
+    assert.equal(labelled.markdown, '<pages-by-label data-labels="backend" data-limit="10">\n</pages-by-label>');
+    assert.deepEqual(labelled.warnings, ['macro recently-updated-dashboard: spaces filter lost']);
+    assert.deepEqual(validateBody(labelled.markdown), []);
+    const messy = convert2(ext('extension', 'recently-updated-dashboard', { labels: 'Backend, ArgoCD,bad name!' }));
+    assert.match(messy.markdown, /data-labels="backend,argocd,bad-name-?"|data-labels="backend,argocd/);
+    const plainDashboard = convert2(ext('extension', 'recently-updated-dashboard', { types: 'page', showProfilePic: 'true', spaces: '', users: '', labels: '' }));
+    assert.equal(plainDashboard.markdown, '<recent-pages data-limit="15">\n</recent-pages>');
+    assert.deepEqual(plainDashboard.warnings, []);
+  });
+
+  it('contributors with the real parameters, the limit bounds and what the block cannot keep', () => {
+    const real = convert2(ext('extension', 'contributors', { scope: 'descendants', limit: '10' }));
+    assert.equal(real.markdown, '<contributors data-limit="10">\n</contributors>');
+    assert.deepEqual(real.warnings, []);
+    assert.equal(convert2(ext('extension', 'contributors', {})).markdown, '<contributors data-limit="10">\n</contributors>');
+    const big = convert2(ext('extension', 'contributors', { limit: '80' }));
+    assert.match(big.markdown, /data-limit="50"/);
+    assert.deepEqual(big.warnings, ['macro contributors: limit 80 cut to 50']);
+    const other = convert2(ext('extension', 'contributors', { scope: 'children', include: 'authors', order: 'name', mode: 'list' }));
+    assert.deepEqual(other.warnings, [
+      'macro contributors: scope children ignored, the page and the pages below it are counted',
+      'macro contributors: include lost',
+      'macro contributors: order lost',
+      'macro contributors: mode lost',
+    ]);
+    assert.deepEqual(validateBody(other.markdown), []);
+  });
+
+  it('the out-of-scope macros keep being dropped with a warning', () => {
+    for (const key of ['blog-posts', 'livesearch', 'listlabels', 'popular-labels', 'project-linker']) {
+      const result = convert2(p(t('antes')), ext('extension', key, { x: '1' }), { type: 'bodiedExtension', attrs: { extensionKey: key }, content: [p(t('contenido'))] });
+      assert.equal(result.markdown, 'antes', key);
+      assert.deepEqual(result.warnings, [`macro ${key}`, `macro ${key}`]);
+    }
+  });
+
+  it('one page with the batch 2 and batch 3 blocks together parses', () => {
+    const result = convert2(
+      ext('extension', 'toc', { maxLevel: '2' }),
+      ext('extension', 'recently-updated', { max: '10' }),
+      ext('extension', 'contributors', { limit: '10' }),
+      ext('extension', 'contentbylabel', { labels: 'backend' }),
+    );
+    assert.deepEqual(validateBody(result.markdown), []);
+    assert.deepEqual(read(result.markdown), ['toc:top:', 'recent-pages:top:10', 'contributors:top:10', 'pages-by-label:top:10']);
+  });
+});
+
+describe('ADF include and excerpt-include (contract batch 3 §4.1)', () => {
+  const GENERAL = { title: 'General', href: '/sophia/spaces/ENGX/pages/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', sophia: true };
+  const GATEKEEPER = { title: 'Gatekeeper', href: 'https://x.atlassian.net/wiki/spaces/OPS/pages/9/Gatekeeper', sophia: false };
+  const withTargets = { ...ctx2, includeTargets: new Map([['General', GENERAL], ['OPS:Gatekeeper', GATEKEEPER]]) };
+  const run = (...nodes: unknown[]) => adfToMarkdown(doc(...nodes), withTargets);
+  const cardOf = (markdown: string) => parseBody(markdown).parsed.cards;
+
+  it('adfIncludeTargets collects the parameters of both macros, wherever they are', async () => {
+    const { adfIncludeTargets } = await import('./adf.js');
+    const found = adfIncludeTargets(
+      doc(ext('extension', 'include', { '': 'General' }), p(t('x'), ext('inlineExtension', 'excerpt-include', { '': 'OPS:Gatekeeper', nopanel: 'true' })), expandOf('E', ext('extension', 'include', { '': 'General' })), ext('extension', 'toc')),
+    );
+    assert.deepEqual([...found].sort(), ['General', 'OPS:Gatekeeper']);
+    assert.equal(adfIncludeTargets('not json').size, 0);
+  });
+
+  it('a block include of a page in a mapped space is an internal link on its own paragraph, with the warning', () => {
+    const result = run(ext('extension', 'include', { '': 'General' }));
+    assert.equal(result.markdown, `[General](${GENERAL.href})`);
+    assert.deepEqual(result.warnings, ['macro include: include became a link to "General"']);
+  });
+
+  it('an inline excerpt-include alone in its paragraph is a block card; with text around it, a chip', () => {
+    const alone = run(p(ext('inlineExtension', 'excerpt-include', { '': 'OPS:Gatekeeper', nopanel: 'true' })));
+    assert.equal(alone.markdown, `[Gatekeeper](card:${GATEKEEPER.href})`);
+    assert.deepEqual(cardOf(alone.markdown).map((card) => card.display), ['block']);
+    assert.deepEqual(alone.warnings, ['macro excerpt-include: include became a link to "Gatekeeper"']);
+    const chip = run(p(t('Ver '), ext('inlineExtension', 'excerpt-include', { '': 'OPS:Gatekeeper' }), t(' para mas')));
+    assert.equal(chip.markdown, `Ver [Gatekeeper](card:${GATEKEEPER.href}) para mas`);
+    assert.deepEqual(cardOf(chip.markdown).map((card) => card.display), ['chip']);
+    const block = run(ext('extension', 'include', { '': 'OPS:Gatekeeper' }));
+    assert.deepEqual(cardOf(block.markdown).map((card) => card.display), ['block']);
+  });
+
+  it('a page that is not found, or a macro with no page, is dropped with a warning', () => {
+    const missing = run(p(t('antes')), ext('extension', 'include', { '': 'Nope' }), ext('extension', 'include', {}));
+    assert.equal(missing.markdown, 'antes');
+    assert.deepEqual(missing.warnings, ['macro include: page not found: Nope, dropped', 'macro include: no page given, dropped']);
+    assert.deepEqual(adfToMarkdown(doc(ext('extension', 'include', { '': 'General' })), ctx2).warnings, ['macro include: page not found: General, dropped']);
+  });
+
+  it('inside a table cell it is a chip, and the title cannot forge markup', () => {
+    const cell = run(table({}, tr(th({}, p(t('A'))), th({}, p(t('B')))), tr(td({}, p(ext('inlineExtension', 'excerpt-include', { '': 'OPS:Gatekeeper' }))), td({}, p(t('x'))))));
+    assert.match(cell.markdown, /\[Gatekeeper\]\(card:https/);
+    const evil = adfToMarkdown(doc(ext('extension', 'include', { '': 'x' })), { ...ctx2, includeTargets: new Map([['x', { title: 'a](javascript:alert(1)) <b>', href: 'https://x.atlassian.net/wiki/spaces/OPS/pages/1/a', sophia: false }]]) });
+    assert.ok(!evil.markdown.includes('](javascript'), evil.markdown);
   });
 });
