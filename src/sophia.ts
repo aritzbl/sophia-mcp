@@ -395,7 +395,7 @@ export class Sophia {
    * Sophia (IMPORT_PAGE_NOT_RECONVERTIBLE, 409, says which of the two is not true). Idempotent.
    */
   importReconvertBodies(pageId: string, versions: { title: string; body: string }[]) {
-    return this.api.put<unknown>(`/import/pages/${enc(pageId)}/bodies`, { versions });
+    return this.api.put<{ page: { id: string; version: number }; changedVersions: number[] }>(`/import/pages/${enc(pageId)}/bodies`, { versions });
   }
 
   /** Deletes an imported page and its whole subtree (only when all of it came from the import). */

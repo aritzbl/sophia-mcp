@@ -655,8 +655,12 @@ async function reconvertPage(sophia: Sophia, config: ToolConfig, input: Reconver
   const versions = await client.versions(input.content_id);
   if (versions.length === 0) throw new ToolInputError(`Confluence page ${input.content_id} has no versions.`);
   if (versions.length !== stored.length) {
+    const edited =
+      stored.length > versions.length
+        ? ` Sophia has MORE versions than Confluence, which almost always means somebody saved a version of this page in Sophia after the import (it was edited in Sophia), so converting it again would overwrite their work. If those edits can be lost, import_purge_page and import_confluence_page bring it back from Confluence.`
+        : ` Run import_confluence_page to append the missing versions, then try again.`;
     throw new ToolInputError(
-      `Confluence has ${versions.length} version(s) of page ${input.content_id} and Sophia has ${stored.length} (page ${pageId}). They have to match to replace the bodies one by one, so nothing was changed. Run import_confluence_page to append the missing versions (if Sophia has fewer), or look at the page by hand.`,
+      `Confluence has ${versions.length} version(s) of page ${input.content_id} and Sophia has ${stored.length} (page ${pageId}). They have to match to replace the bodies one by one, so nothing was changed.${edited}`,
     );
   }
 
@@ -707,8 +711,13 @@ async function reconvertPage(sophia: Sophia, config: ToolConfig, input: Reconver
   }
 
   // 5. Write: the API checks that the page came from the import and was never edited in Sophia (409 otherwise).
-  await sophia.importReconvertBodies(pageId, payload);
-  return [head, `reconverted: ${payload.length} version(s) sent, bodies replaced in place (authors, dates, comments, files, labels, cover and icon untouched)`, warningLines].join('\n');
+  const answer = await sophia.importReconvertBodies(pageId, payload);
+  const changedVersions = [...(answer.changedVersions ?? [])].sort((a, b) => a - b);
+  const outcome =
+    changedVersions.length === 0
+      ? `reconverted: no version changed (all ${payload.length} bodies were already what the current converter writes)`
+      : `reconverted: ${changedVersions.length} of ${payload.length} version(s) changed: ${changedVersions.join(', ')}; bodies replaced in place (authors, dates, comments, files, labels, cover and icon untouched)`;
+  return [head, outcome, warningLines].join('\n');
 }
 
 // -------------------------------------------------------------- inventory ----

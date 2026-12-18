@@ -101,8 +101,9 @@ class FakeSophia implements SophiaApi {
       if (this.failBodies) throw this.failBodies;
       const current = this.stored.get(match[1]) ?? [];
       if (body.versions.length !== current.length) throw new SophiaApiError(400, 'count', 'VALIDATION_FAILED');
+      const changedVersions = body.versions.flatMap((v: { title: string; body: string }, index: number) => (v.title === current[index].title && v.body === current[index].body ? [] : [index + 1]));
       this.stored.set(match[1], body.versions.map((v: { title: string; body: string }) => ({ ...v })));
-      return { page: { id: match[1], version: body.versions.length } } as never;
+      return { page: { id: match[1], version: body.versions.length }, changedVersions } as never;
     }
     throw new Error(`Unexpected PUT ${path}`);
   }
@@ -225,7 +226,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(put.method, 'PUT');
     assert.equal(put.path, `/import/pages/${ID700}/bodies`);
     assert.deepEqual(put.body, { versions: [{ title: 'Reco 1', body: 'Old' }, { title: 'Reco 2 (renamed)', body: EXPECTED_V2 }] });
-    assert.match(result.text, /reconverted: 2 version\(s\) sent/);
+    assert.match(result.text, /reconverted: 1 of 2 version\(s\) changed: 2;/);
     assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 
@@ -238,6 +239,14 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(JSON.stringify([...sophiaApi.stored]), first);
     const bodies = sophiaApi.writes().map((w) => JSON.stringify(w.body));
     assert.equal(bodies[0], bodies[1]);
+    assert.match(again.text, /reconverted: no version changed \(all 2 bodies were already/);
+  });
+
+  it('reports which versions the API says changed', async () => {
+    seed('700', [{ title: 'Reco 1', body: 'stale' }, { title: 'Reco 2', body: EXPECTED_V2 }]);
+    const result = await call({ content_id: '700' });
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /reconverted: 1 of 2 version\(s\) changed: 1;/);
   });
 
   it('the space homepage gets recent-pages and contributors with no warnings', async () => {
@@ -263,6 +272,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(result.isError, true);
     assert.match(result.text, /Confluence has 2 version\(s\) of page 700 and Sophia has 3/);
     assert.match(result.text, /nothing was changed/);
+    assert.match(result.text, /MORE versions than Confluence.*edited in Sophia.*import_purge_page/);
     assert.equal(sophiaApi.writes().length, 0);
   });
 
