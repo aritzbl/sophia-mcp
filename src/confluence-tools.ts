@@ -575,14 +575,14 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown (rich tables, columns, figures with size and caption, text color, highlight, underline, indentation, toc / children / pages-by-label / recent-pages / contributors, expands as details, link cards, embeds and custom panels use the Sophia HTML-like body syntax, see confluence_preview) with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). A page that is archived in Confluence (status archived; folders are never archived) is archived in Sophia at the very end, after everything else, with PUT /import/pages/:id/archive: the archiver and the date are the author and date of the LAST Confluence version (the version Confluence creates when archiving; with a single version there is no better data); only that page is archived, not its children, and a re-run answers `archived: already`. Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`, plus `archived` (set, already or failed) for archived pages. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown (rich tables, columns, figures with size and caption, text color, highlight, underline, indentation, toc / children / pages-by-label / recent-pages / contributors, expands as details, link cards, embeds and custom panels use the Sophia HTML-like body syntax, see confluence_preview) with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so; a parent that is not published (a draft, or deleted) can never be, so the page then goes where a top-level one would (root_parent_id, or the root of the space) with a warning. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). A page that is archived in Confluence (status archived; folders are never archived) is archived in Sophia at the very end, after everything else, with PUT /import/pages/:id/archive: the archiver and the date are the author and date of the LAST Confluence version (the version Confluence creates when archiving; with a single version there is no better data); only that page is archived, not its children, and a re-run answers `archived: already`. Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`, plus `archived` (set, already or failed) for archived pages. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
         space_key: spaceKeySchema.describe('SOPHIA space key to import into (not the Confluence key).'),
         mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file: {"people": {accountId: sophiaUserUuid}, "spaces": {CONFLUENCE_KEY: SOPHIA_KEY}, "jiraKeys": {JIRA_KEY: KANBIO_KEY}}.'),
         title: z.string().trim().min(1).max(200).optional().describe('Optional. Replaces the title of EVERY version it sends (pages and folders), so the history shows no title change, e.g. to name a space homepage after its space. On a re-run it applies to the appended versions too. Omit it to keep the Confluence titles.'),
-        root_parent_id: rootParentSchema.optional().describe('Optional. Parent used ONLY when the Confluence page/folder has no page/folder parent (otherwise ignored): a Sophia page uuid, or the Confluence content id (digits) of a page already imported. A Confluence id that is not imported yet is refused and nothing is written. Without it a top-level item goes to the root of the space.'),
+        root_parent_id: rootParentSchema.optional().describe('Optional. Parent used ONLY when the Confluence page/folder has no page/folder parent, or its parent is not published (a draft or deleted page; otherwise ignored): a Sophia page uuid, or the Confluence content id (digits) of a page already imported. A Confluence id that is not imported yet is refused and nothing is written. Without it a top-level item goes to the root of the space.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -771,6 +771,24 @@ export function importOrder(items: CfNode[]): CfNode[] {
 
 // ----------------------------------------------------------------- import ----
 
+/**
+ * Why a parent that is not imported can never be: a short reason when Confluence does not serve it as published
+ * (a draft or trashed status, or 404/403, which is what a draft of somebody else or a deleted page answers), or
+ * undefined when it is a published page or folder that only has to be imported first. Other errors are thrown.
+ */
+async function parentNotPublished(client: ConfluenceClient, id: string, type: 'page' | 'folder'): Promise<string | undefined> {
+  try {
+    const parent = type === 'folder' ? await client.folder(id) : await client.page(id);
+    const status = (parent as { status?: string }).status;
+    return status === 'draft' || status === 'trashed' ? status : undefined;
+  } catch (error) {
+    if (error instanceof ConfluenceError && (error.status === 404 || error.status === 403)) {
+      return `a draft or deleted page: Confluence answers ${error.status}`;
+    }
+    throw error;
+  }
+}
+
 interface ImportInput {
   content_id: string;
   content_type: 'page' | 'folder';
@@ -790,16 +808,23 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   const title = input.title ?? (info.title || `Untitled ${input.content_id}`);
   const parentId = info.parentId && (info.parentType === 'page' || info.parentType === 'folder') ? info.parentId : null;
 
-  // 2. The parent has to be there already (no writes yet).
+  // 2. The parent has to be there already (no writes yet). A parent that is not published (a draft, or gone)
+  // can never be imported, so the page is placed as if it had no parent, and a warning says so.
   let parentSophiaId: string | undefined;
+  let unpublishedParent: string | undefined;
   if (parentId) {
     const [row] = await sophia.importMap('confluence_page', [parentId]);
-    if (!row) {
-      throw new ToolInputError(
-        `The parent of "${title}" (Confluence ${info.parentType} ${parentId}) is not imported yet. Import it first with import_confluence_page (content_type "${info.parentType}", content_id "${parentId}"), then this one. Nothing was written.`,
-      );
+    if (row) {
+      parentSophiaId = row.entityId;
+    } else {
+      unpublishedParent = await parentNotPublished(client, parentId, info.parentType === 'folder' ? 'folder' : 'page');
+      if (!unpublishedParent) {
+        throw new ToolInputError(
+          `The parent of "${title}" (Confluence ${info.parentType} ${parentId}) is not imported yet. Import it first with import_confluence_page (content_type "${info.parentType}", content_id "${parentId}"), then this one. Nothing was written.`,
+        );
+      }
+      if (input.root_parent_id) parentSophiaId = await resolveRootParent(sophia, input.root_parent_id, title);
     }
-    parentSophiaId = row.entityId;
   } else if (input.root_parent_id) {
     parentSophiaId = await resolveRootParent(sophia, input.root_parent_id, title);
   }
@@ -849,6 +874,9 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
   const warnings = new Set<string>();
   if (info.parentId && !parentId) {
     warnings.add(`parent not page or folder: ${info.parentType ?? 'unknown'} ${info.parentId} cannot be imported, so the page went ${parentSophiaId ? 'under root_parent_id' : 'to the root of the space'}`);
+  }
+  if (unpublishedParent) {
+    warnings.add(`parent not published: ${info.parentType} ${parentId} (${unpublishedParent}) cannot be imported, so the page went ${parentSophiaId ? 'under root_parent_id' : 'to the root of the space'}`);
   }
   let importVersions: ImportVersion[];
   const allDocs = [...data.bodies.map((b) => b.adf), ...data.comments.map((c) => c.adf)];

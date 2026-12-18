@@ -157,6 +157,8 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     '301': [{ number: 1, title: 'Top level', createdAt: '2021-01-01T10:00:00.000Z' }],
     '302': [{ number: 1, title: 'Another top level', createdAt: '2021-01-01T10:00:00.000Z' }],
     '500': [{ number: 1, title: 'Board child', createdAt: '2021-01-01T10:00:00.000Z' }],
+    // 501 hangs under page 888, a draft nobody published: Confluence answers 404 for it.
+    '501': [{ number: 1, title: 'Draft child', createdAt: '2021-01-01T10:00:00.000Z' }],
     '400': [{ number: 1, title: 'Child', createdAt: '2021-01-01T10:00:00.000Z' }],
     // 600 is archived in Confluence: its last version (by acc2) is the one that archived it.
     '600': [{ number: 1, title: 'Old design', createdAt: '2021-01-01T10:00:00.000Z' }, { number: 2, title: 'Old design', createdAt: '2021-06-01T09:30:00.000Z' }],
@@ -217,7 +219,7 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const extra = /^\/wiki\/api\/v2\/pages\/(3\d\d|4\d\d|5\d\d|6\d\d)(\/versions|\/attachments|\/footer-comments|\/inline-comments)?$/.exec(path);
     if (extra) {
       const id = extra[1];
-      const parent = id === '500' ? { parentId: '777', parentType: 'whiteboard' } : id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
+      const parent = id === '500' ? { parentId: '777', parentType: 'whiteboard' } : id === '501' ? { parentId: '888', parentType: 'page' } : id.startsWith('4') ? { parentId: '900', parentType: 'folder' } : { parentId: null, parentType: null };
       const own = extraVersions[id].filter((v) => !version || v.number === Number(version));
       const last = own[own.length - 1];
       if (extra[2] === '/versions') return list(extraVersions[id].map((v) => ({ number: v.number, authorId: id === '600' && v.number === 2 ? 'acc2' : 'acc1', createdAt: v.createdAt })));
@@ -516,6 +518,23 @@ describe('Confluence tools end to end (fake Confluence + fake Sophia)', () => {
     const result = await call('import_confluence_page', importArgs({ content_id: '302', root_parent_id: '300' }));
     assert.equal(result.isError, false, result.text);
     assert.equal(sophiaApi.writes()[0].body?.parentPageId, importId('confluence_page', '300'));
+  });
+
+  it('a parent that is not published goes like a top-level page: under root_parent_id, with a warning', async () => {
+    const uuid = importId('confluence_page', '300');
+    const result = await call('import_confluence_page', importArgs({ content_id: '501', root_parent_id: uuid }));
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /parent not published: page 888 \(a draft or deleted page: Confluence answers 404\).*under root_parent_id/);
+    assert.equal(sophiaApi.writes()[0].body?.parentPageId, uuid);
+  });
+
+  it('a parent that is not published, without root_parent_id, leaves the page at the root of the space', async () => {
+    sophiaApi.map.delete('confluence_page:501');
+    sophiaApi.calls = [];
+    const result = await call('import_confluence_page', importArgs({ content_id: '501' }));
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /parent not published: page 888 .*to the root of the space/);
+    assert.equal(sophiaApi.writes()[0].body?.parentPageId, undefined);
   });
 
   it('root_parent_id is ignored when the page has a Confluence parent', async () => {
