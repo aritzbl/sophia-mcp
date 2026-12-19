@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { adfAccountIds, adfCardPageIds, adfToMarkdown, warningKind } from './adf.js';
+import { adfAccountIds, adfCardPageIds, adfLinkRefs, adfToMarkdown, tinyLinkPageId, warningKind } from './adf.js';
 import type { AdfContext } from './adf.js';
 import { importId } from './ids.js';
 
@@ -343,5 +343,148 @@ describe('ADF macros and unknown nodes', () => {
     assert.equal(adfToMarkdown(JSON.stringify(doc(p(t('hola')))), ctx()).markdown, 'hola');
     assert.equal(adfToMarkdown(null, ctx()).markdown, '');
     assert.equal(adfToMarkdown('  texto  ', ctx()).markdown, 'texto');
+  });
+});
+
+describe('ADF links that only name an id: tiny, editor, folder and space links', () => {
+  const inlineLink = (href: string, label = 'x') => p(t(label, { type: 'link', attrs: { href } }));
+  const card = (url: string) => ({ type: 'inlineCard', attrs: { url } });
+  const SITE = 'https://x.atlassian.net';
+  const sophiaHref = (id: string) => `/sophia/spaces/LEGACY/pages/${importId('confluence_page', id)}`;
+  const linkedPages = new Map([
+    ['98408', { href: sophiaHref('98408'), title: '📘 Runbook' }],
+    ['131071', { href: sophiaHref('131071'), title: 'Diseño' }],
+    ['500', { href: sophiaHref('500'), title: 'Carpeta de specs' }],
+    ['600', { href: sophiaHref('600'), title: 'Operaciones' }],
+  ]);
+  const spaceHomes = new Map([['OPS', '600'], ['tech', '600'], ['~5f4f91b6', '600']]);
+  const linked = { linkedPages, spaceHomes };
+
+  it('decodes tiny link codes: little-endian bytes in URL-safe base64, trailing zero bytes cut', () => {
+    assert.equal(tinyLinkPageId('aIAB'), '98408');
+    assert.equal(tinyLinkPageId('--8B'), '131071', '- stands for /');
+    assert.equal(tinyLinkPageId('__8B'), '126971', '_ stands for +');
+    assert.equal(tinyLinkPageId('NBI'), '4660', 'the padding is cut too');
+    assert.equal(tinyLinkPageId('AAAB'), '65536');
+    assert.equal(tinyLinkPageId('vAI'), '700');
+    assert.equal(tinyLinkPageId('AAAA'), undefined, 'zero is not a page');
+    assert.equal(tinyLinkPageId('a/b'), undefined);
+    assert.equal(tinyLinkPageId(''), undefined);
+    assert.equal(tinyLinkPageId('A'.repeat(17)), undefined);
+  });
+
+  it('a tiny link to an imported page becomes an internal link, with or without a query or a trailing slash', () => {
+    assert.equal(text([inlineLink(`${SITE}/wiki/x/aIAB`, 'ver')], linked), `[ver](${sophiaHref('98408')})`);
+    assert.equal(text([inlineLink(`${SITE}/wiki/x/aIAB/?atlOrigin=abc#Section`, 'ver')], linked), `[ver](${sophiaHref('98408')})`);
+    assert.equal(text([inlineLink(`${SITE}/wiki/x/--8B`, 'ver')], linked), `[ver](${sophiaHref('131071')})`);
+    assert.deepEqual(md([inlineLink(`${SITE}/wiki/x/aIAB`)], linked).warnings, []);
+  });
+
+  it('editor links (pages/edit-v2/<id> and pages/edit/<id>) and folder links of an imported target become internal links', () => {
+    assert.equal(text([inlineLink(`${SITE}/wiki/spaces/CID/pages/edit-v2/98408`, 'editar')], linked), `[editar](${sophiaHref('98408')})`);
+    assert.equal(text([inlineLink(`${SITE}/wiki/spaces/CID/pages/edit-v2/98408?draftShareId=1f2e`, 'e')], linked), `[e](${sophiaHref('98408')})`);
+    assert.equal(text([inlineLink(`${SITE}/wiki/spaces/CID/pages/edit/98408`, 'e')], linked), `[e](${sophiaHref('98408')})`);
+    assert.equal(text([inlineLink(`${SITE}/wiki/spaces/OPS/folder/500?atlOrigin=x`, 'specs')], linked), `[specs](${sophiaHref('500')})`);
+    assert.deepEqual(md([inlineLink(`${SITE}/wiki/spaces/OPS/folder/500`)], linked).warnings, []);
+  });
+
+  it('a link to a space (its overview, a trailing slash, an old key, a personal space) goes to the imported homepage', () => {
+    for (const path of ['/wiki/spaces/OPS', '/wiki/spaces/OPS/', '/wiki/spaces/OPS/overview', '/wiki/spaces/OPS/overview?homepageId=600', '/wiki/spaces/tech/overview', '/wiki/spaces/%7E5f4f91b6']) {
+      const result = md([inlineLink(`${SITE}${path}`, 'espacio')], linked);
+      assert.equal(result.markdown, `[espacio](${sophiaHref('600')})`, path);
+      assert.deepEqual(result.warnings, [], path);
+    }
+  });
+
+  it('a card uses the Confluence title when there is one, else the Sophia title', () => {
+    assert.equal(text([p(card(`${SITE}/wiki/x/aIAB`))], { ...linked, pageTitles: new Map([['98408', 'Runbook']]) }), `[Runbook](${sophiaHref('98408')})`);
+    assert.equal(text([p(card(`${SITE}/wiki/x/aIAB`))], linked), `[📘 Runbook](${sophiaHref('98408')})`);
+    assert.equal(text([p(card(`${SITE}/wiki/spaces/OPS/folder/500`))], linked), `[Carpeta de specs](${sophiaHref('500')})`);
+    assert.equal(text([p(card(`${SITE}/wiki/spaces/OPS/overview`))], linked), `[Operaciones](${sophiaHref('600')})`);
+  });
+
+  it('a linked image (media with a link mark) points to the Sophia page too', () => {
+    const media = { type: 'mediaSingle', content: [{ type: 'media', attrs: { id: 'file-1', type: 'file' }, marks: [{ type: 'link', attrs: { href: `${SITE}/wiki/x/aIAB` } }] }] };
+    assert.match(text([media], linked), new RegExp(`\\]\\(${sophiaHref('98408').replace(/[/]/g, '\\/')}\\)`));
+  });
+
+  it('a target that is not imported keeps its Confluence URL, with a warning that says why', () => {
+    const tiny = md([inlineLink(`${SITE}/wiki/x/5wM`)], linked);
+    assert.equal(tiny.markdown, `[x](${SITE}/wiki/x/5wM)`);
+    assert.deepEqual(tiny.warnings, [`tiny link: ${SITE}/wiki/x/5wM (page 999 not imported)`]);
+    const edit = md([inlineLink(`${SITE}/wiki/spaces/CID/pages/edit-v2/77`)], linked);
+    assert.equal(edit.markdown, `[x](${SITE}/wiki/spaces/CID/pages/edit-v2/77)`);
+    assert.deepEqual(edit.warnings, [`editor link: ${SITE}/wiki/spaces/CID/pages/edit-v2/77 (page 77 not imported)`]);
+    const folder = md([inlineLink(`${SITE}/wiki/spaces/OPS/folder/78`)], linked);
+    assert.deepEqual(folder.warnings, [`folder link: ${SITE}/wiki/spaces/OPS/folder/78 (folder 78 not imported)`]);
+    const space = md([inlineLink(`${SITE}/wiki/spaces/NOPE/overview`)], linked);
+    assert.equal(space.markdown, `[x](${SITE}/wiki/spaces/NOPE/overview)`);
+    assert.deepEqual(space.warnings, [`space link: ${SITE}/wiki/spaces/NOPE/overview (home of space NOPE unknown)`]);
+    const home = md([inlineLink(`${SITE}/wiki/spaces/OPS`)], { spaceHomes });
+    assert.deepEqual(home.warnings, [`space link: ${SITE}/wiki/spaces/OPS (page 600 not imported)`]);
+    const card404 = md([p(card(`${SITE}/wiki/x/5wM`))], linked);
+    assert.equal(card404.markdown, `[](card:${SITE}/wiki/x/5wM)`);
+    assert.equal(warningKind(card404.warnings[0]), 'tiny link');
+  });
+
+  it('without the lookups (no linkedPages) every such link stays as it was', () => {
+    for (const path of ['/wiki/x/aIAB', '/wiki/spaces/CID/pages/edit-v2/98408', '/wiki/spaces/OPS/folder/500', '/wiki/spaces/OPS']) {
+      assert.equal(text([inlineLink(`${SITE}${path}`)]), `[x](${SITE}${path})`, path);
+    }
+  });
+
+  it('databases, whiteboards, app links, other sites and an invalid tiny code are not touched', () => {
+    const kept = [
+      `${SITE}/wiki/spaces/HTC/database/651034628`,
+      `${SITE}/wiki/spaces/OPS/whiteboard/549584900`,
+      `${SITE}/wiki/spaces/~766660823/whiteboard/1`,
+      `${SITE}/wiki/pages/resumedraft.action?draftId=1`,
+      `${SITE}/wiki/pages/createpage.action?spaceKey=CID`,
+      `${SITE}/wiki/rest/api/content/1`,
+      `${SITE}/wiki/templates/123`,
+      `${SITE}/wiki/spaces/OPS/pages`,
+      `${SITE}/wiki/spaces/OPS/blog/2024/01/01/1`,
+      `https://other.atlassian.net/wiki/x/aIAB`,
+      `https://example.test/wiki/spaces/OPS`,
+    ];
+    for (const href of kept) {
+      const result = md([inlineLink(href)], linked);
+      assert.equal(result.markdown, `[x](${href})`, href);
+      assert.deepEqual(result.warnings, [], href);
+    }
+    const invalid = md([inlineLink(`${SITE}/wiki/x/AAAA`)], linked);
+    assert.equal(invalid.markdown, `[x](${SITE}/wiki/x/AAAA)`);
+    assert.deepEqual(invalid.warnings, [`tiny link: ${SITE}/wiki/x/AAAA (invalid code)`]);
+  });
+
+  it('a page link of a space that is not in the mapping (key 294927) keeps its old behaviour', () => {
+    const result = md([inlineLink(`${SITE}/wiki/spaces/294927/pages/12/Webinar`)], linked);
+    assert.equal(result.markdown, `[x](${SITE}/wiki/spaces/294927/pages/12/Webinar)`);
+    assert.deepEqual(result.warnings, ['space unmapped: 294927']);
+  });
+
+  it('adfLinkRefs collects the ids and space keys of links, cards and linked images on the site only', () => {
+    const media = { type: 'mediaSingle', content: [{ type: 'media', attrs: { id: 'f', type: 'file' }, marks: [{ type: 'link', attrs: { href: `${SITE}/wiki/spaces/OPS/folder/500` } }] }] };
+    const refs = adfLinkRefs(
+      doc(
+        inlineLink(`${SITE}/wiki/x/aIAB`),
+        p(card(`${SITE}/wiki/spaces/CID/pages/edit-v2/77`)),
+        { type: 'blockCard', attrs: { data: { url: `${SITE}/wiki/spaces/%7Eabc/overview` } } },
+        media,
+        inlineLink(`${SITE}/wiki/spaces/tech`),
+        inlineLink(`${SITE}/wiki/spaces/OPS/pages/9/Runbook`),
+        inlineLink(`${SITE}/wiki/spaces/HTC/database/1`),
+        inlineLink('https://other.test/wiki/x/vAI'),
+        inlineLink(`${SITE}/wiki/x/AAAA`),
+      ),
+      [SITE],
+    );
+    assert.deepEqual([...refs.contentIds].sort(), ['500', '77', '98408']);
+    assert.deepEqual([...refs.spaceKeys].sort(), ['tech', '~abc']);
+  });
+
+  it('adfCardPageIds includes the pages of tiny and editor cards, so they get their Confluence title', () => {
+    const ids = adfCardPageIds(doc(p(card(`${SITE}/wiki/x/aIAB`), card(`${SITE}/wiki/spaces/CID/pages/edit-v2/77`), card(`${SITE}/wiki/spaces/OPS/folder/500`))), [SITE]);
+    assert.deepEqual([...ids].sort(), ['77', '98408']);
   });
 });

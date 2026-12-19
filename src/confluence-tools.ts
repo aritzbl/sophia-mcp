@@ -2,8 +2,8 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { adfAccountIds, adfCardPageIds, adfIncludeTargets, adfToMarkdown, escapeText, warningKind } from './adf.js';
-import type { AdfContext, IncludeTarget } from './adf.js';
+import { adfAccountIds, adfCardPageIds, adfIncludeTargets, adfLinkRefs, adfToMarkdown, escapeText, warningKind } from './adf.js';
+import type { AdfContext, IncludeTarget, LinkedPage } from './adf.js';
 import { absolutePath, importAttachment } from './attachments.js';
 import type { PreparedFile } from './attachments.js';
 import { chunkVersions } from './chunks.js';
@@ -117,7 +117,7 @@ function contextFor(
   confluenceSpaceKey: string | undefined,
   names: Record<string, string> = {},
   pageTitles: ReadonlyMap<string, string> = new Map(),
-  extra: { isSpaceHome?: boolean; includeTargets?: ReadonlyMap<string, IncludeTarget> } = {},
+  extra: Pick<AdfContext, 'isSpaceHome' | 'includeTargets' | 'linkedPages' | 'spaceHomes'> = {},
 ): AdfContext {
   return {
     people: mapping.people,
@@ -179,6 +179,68 @@ async function resolveIncludes(
     }
   });
   return targets;
+}
+
+/** How many source ids one GET /import/map asks for. */
+const IMPORT_MAP_CHUNK = 100;
+
+/**
+ * Where the tiny, editor, folder and space links of these documents point (see adfLinkRefs). The converter is synchronous,
+ * so this runs first, and it only reads: the homepage of each linked space in Confluence (GET /spaces?keys=, which also
+ * answers for the old key of a renamed space), then which of the linked ids are imported into Sophia (GET /import/map) and
+ * the space and title of each (GET /pages/:id). A target that is not imported, or is in the trash, is left out, so the
+ * converter keeps its Confluence URL with a warning; a lookup that fails is a warning too.
+ */
+async function resolveLinkedPages(
+  client: ConfluenceClient,
+  sophia: Sophia,
+  docs: unknown[],
+  warnings: Set<string>,
+): Promise<{ linkedPages: Map<string, LinkedPage>; spaceHomes: Map<string, string> }> {
+  const contentIds = new Set<string>();
+  const spaceKeys = new Set<string>();
+  for (const doc of docs) {
+    const refs = adfLinkRefs(doc, [...client.siteOrigins]);
+    for (const id of refs.contentIds) contentIds.add(id);
+    for (const key of refs.spaceKeys) spaceKeys.add(key);
+  }
+  const linkedPages = new Map<string, LinkedPage>();
+  const spaceHomes = new Map<string, string>();
+  await mapLimit([...spaceKeys], client.concurrency, async (key) => {
+    try {
+      const space = await client.space(key);
+      if (!space.homepageId) return;
+      spaceHomes.set(key, space.homepageId);
+      contentIds.add(space.homepageId);
+    } catch (error) {
+      if (error instanceof ToolInputError) return; // no such space: the converter warns about the link
+      const why = error instanceof ConfluenceError && error.status > 0 ? `HTTP ${error.status}` : 'network error';
+      warnings.add(`space link unreadable: ${key.slice(0, 60)} (${why})`);
+    }
+  });
+  if (contentIds.size === 0) return { linkedPages, spaceHomes };
+  const ids = [...contentIds];
+  const rows: { sourceId: string; entityId: string }[] = [];
+  try {
+    for (let start = 0; start < ids.length; start += IMPORT_MAP_CHUNK) {
+      rows.push(...(await sophia.importMap('confluence_page', ids.slice(start, start + IMPORT_MAP_CHUNK))));
+    }
+  } catch (error) {
+    warnings.add(`link targets unreadable: ${ids.length} id(s), Sophia import map failed (${describeError(error).slice(0, 80)})`);
+    return { linkedPages, spaceHomes };
+  }
+  // Sophia throttles a token at a few parallel requests: keep this low.
+  await mapLimit(rows, Math.min(2, client.concurrency), async (row) => {
+    try {
+      const page = await sophia.page(row.entityId);
+      if (page.trashedAt) return;
+      linkedPages.set(row.sourceId, { href: pagePath(page.space.key, page.id), title: page.title });
+    } catch (error) {
+      if (error instanceof SophiaApiError && error.status === 404) return;
+      warnings.add(`link target unreadable: ${row.sourceId} (${describeError(error).slice(0, 80)})`);
+    }
+  });
+  return { linkedPages, spaceHomes };
 }
 
 /** Titles of the Confluence pages the link cards of these documents point to (one GET per page id, cached by the client). */
@@ -553,9 +615,11 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
           spaces: spacesFor(mapping, confluenceSpace, mapping.spaces[confluenceSpace]),
           warnings: propertyWarnings,
         });
+        const linked = await resolveLinkedPages(client, sophia, [body.adf], propertyWarnings);
         const ctx = contextFor(client, mapping, attachments, mapping.spaces[confluenceSpace], confluenceSpace, names, pageTitles, {
           isSpaceHome: spaceDetail.homepageId === input.page_id,
           includeTargets,
+          ...linked,
         });
         const { markdown, warnings } = adfToMarkdown(body.adf, ctx, 'page');
         const unique = [...new Set([...propertyWarnings, ...warnings])];
@@ -575,7 +639,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Import a Confluence page or folder into Sophia (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown (rich tables, columns, figures with size and caption, text color, highlight, underline, indentation, toc / children / pages-by-label / recent-pages / contributors, expands as details, link cards, embeds and custom panels use the Sophia HTML-like body syntax, see confluence_preview) with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so; a parent that is not published (a draft, or deleted) can never be, so the page then goes where a top-level one would (root_parent_id, or the root of the space) with a warning. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). A page that is archived in Confluence (status archived; folders are never archived) is archived in Sophia at the very end, after everything else, with PUT /import/pages/:id/archive: the archiver and the date are the author and date of the LAST Confluence version (the version Confluence creates when archiving; with a single version there is no better data); only that page is archived, not its children, and a re-run answers `archived: already`. Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`, plus `archived` (set, already or failed) for archived pages. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. Reads ONE page (or folder) from Confluence and imports it into the Sophia space space_key (created with import_create_space): ALL its versions converted to Sophia Markdown (rich tables, columns, figures with size and caption, text color, highlight, underline, indentation, toc / children / pages-by-label / recent-pages / contributors, expands as details, link cards, embeds and custom panels use the Sophia HTML-like body syntax, see confluence_preview) with their authors and dates, its files (downloaded and uploaded by their uploaders with their dates; the page is created first, because files need it) and its comments (footer and inline, replies included; inline ones start with a quote of the text they were about; resolved ones too). A folder becomes a page with an empty body. The parent must already be imported (import parents first, in the order confluence_inventory gives), else it says so; a parent that is not published (a draft, or deleted) can never be, so the page then goes where a top-level one would (root_parent_id, or the root of the space) with a warning. BEFORE writing anything it checks that every person the page needs (authors of the page, versions, files and comments, and everybody mentioned) is in mapping.people, and if not it lists the missing accountIds and writes nothing. Also, for pages: the title emoji (property emoji-title-published) is prefixed to the title of every version; the cover (property cover-picture-id-published: an attachment of the page or an image URL, which is downloaded and imported as one more file) and, for the homepage of a space, the space logo as the page icon are set after the files; links to Confluence pages use the page title as their text; tiny (/wiki/x/…), editor (pages/edit-v2/<id>), folder and space links become internal links when their target is already imported, else they keep the Confluence URL with a warning. Idempotent: running it again only appends versions the page does not have yet (files and comments are matched by their Confluence id; cover, icon and labels are set again). The page labels are copied too (names normalized: lowercase, a-z 0-9 . _ -; personal "my" labels are skipped; the set is always sent, an empty one too, so every run REPLACES the labels of the Sophia page with the Confluence ones; an older Sophia without label routes only gets a warning). A page that is archived in Confluence (status archived; folders are never archived) is archived in Sophia at the very end, after everything else, with PUT /import/pages/:id/archive: the archiver and the date are the author and date of the LAST Confluence version (the version Confluence creates when archiving; with a single version there is no better data); only that page is archived, not its children, and a re-run answers `archived: already`. Answers a short summary with warning counts and the lines `title emoji`, `cover` (set, none or failed), `icon` and `labels`, plus `archived` (set, already or failed) for archived pages. For one Sophia space that holds many Confluence spaces ("Legacy"), import each space homepage with title = the space name, then everything else with root_parent_id = that homepage.',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence content id is a number.').describe('Confluence page or folder id.'),
         content_type: z.enum(['page', 'folder']),
@@ -595,7 +659,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Convert an imported Confluence page again (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. For a page that was imported with an older converter (for example a space home that lost its recently-updated list): reads the page and ALL its versions from Confluence again, converts them with the current converter and replaces the body of every Sophia version in place with PUT /import/pages/:id/bodies. Authors, dates, version numbers, titles, comments, files, labels, cover, icon, archived state and position do not change, and nothing is purged. The title of each Sophia version is kept as it is. It refuses, writing nothing, when the page is a folder, is not imported, has a different number of versions in Confluence and in Sophia, or when Sophia answers 409 IMPORT_PAGE_NOT_RECONVERTIBLE (the page was not created by the import, or somebody saved a version in Sophia after it). dry_run writes nothing: it converts, compares each version with the body Sophia has now and says which versions would change, with the conversion warnings. Idempotent: running it twice leaves the same bodies. mapping_path is the same file import_confluence_page takes (people, spaces, jiraKeys).',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. For a page that was imported with an older converter (for example a space home that lost its recently-updated list, or a page whose tiny, editor, folder or space links were left as Confluence URLs because their targets were not imported yet): reads the page and ALL its versions from Confluence again, converts them with the current converter and replaces the body of every Sophia version in place with PUT /import/pages/:id/bodies. Authors, dates, version numbers, titles, comments, files, labels, cover, icon, archived state and position do not change, and nothing is purged. The title of each Sophia version is kept as it is. It refuses, writing nothing, when the page is a folder, is not imported, has a different number of versions in Confluence and in Sophia, or when Sophia answers 409 IMPORT_PAGE_NOT_RECONVERTIBLE (the page was not created by the import, or somebody saved a version in Sophia after it). dry_run writes nothing: it converts, compares each version with the body Sophia has now and says which versions would change, with the conversion warnings. Idempotent: running it twice leaves the same bodies. mapping_path is the same file import_confluence_page takes (people, spaces, jiraKeys).',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.').describe('Confluence page id (the page must already be imported).'),
         mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file: {"people": {accountId: sophiaUserUuid}, "spaces": {CONFLUENCE_KEY: SOPHIA_KEY}, "jiraKeys": {JIRA_KEY: KANBIO_KEY}}.'),
@@ -678,9 +742,11 @@ async function reconvertPage(sophia: Sophia, config: ToolConfig, input: Reconver
     spaces: spacesFor(mapping, spaceDetail.key, sophiaSpace),
     warnings,
   });
+  const linked = await resolveLinkedPages(client, sophia, docs, warnings);
   const ctx = contextFor(client, mapping, attachments, sophiaSpace, spaceDetail.key, names, pageTitles, {
     isSpaceHome: spaceDetail.homepageId === input.content_id,
     includeTargets,
+    ...linked,
   });
   const payload = stored.map((version, index) => {
     const converted = adfToMarkdown(bodies[index].adf, ctx, 'page');
@@ -887,9 +953,11 @@ async function importContent(sophia: Sophia, config: ToolConfig, input: ImportIn
     spaces: spacesFor(mapping, confluenceSpace, input.space_key),
     warnings,
   });
+  const linked = await resolveLinkedPages(client, sophia, allDocs, warnings);
   const ctx = contextFor(client, mapping, data.attachments, input.space_key, confluenceSpace, names, pageTitles, {
     isSpaceHome: spaceDetail ? spaceDetail.homepageId === input.content_id : undefined,
     includeTargets,
+    ...linked,
   });
 
   // Title emoji, cover and space logo (reads only; a property that cannot be read or understood is a warning).

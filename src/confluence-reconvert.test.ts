@@ -18,6 +18,7 @@ import { Sophia } from './sophia.js';
 const doc = (...content: unknown[]) => JSON.stringify({ type: 'doc', version: 1, content });
 const p = (...content: unknown[]) => ({ type: 'paragraph', content });
 const t = (text: string) => ({ type: 'text', text });
+const link = (text: string, href: string) => ({ type: 'text', text, marks: [{ type: 'link', attrs: { href } }] });
 const wrap = (adf: string) => ({ body: { atlas_doc_format: { representation: 'atlas_doc_format', value: adf } } });
 const macro = (type: string, key: string, params: Record<string, string> = {}) => ({
   type,
@@ -41,6 +42,23 @@ const CONFLUENCE: Record<string, { title: string; versions: { number: number; ad
     ],
   },
   '701': { title: 'Lost include', versions: [{ number: 1, adf: doc(macro('extension', 'include', { '': 'Missing' })) }] },
+  '702': {
+    title: 'Links',
+    versions: [
+      {
+        number: 1,
+        adf: doc(
+          p(link('a', 'https://x.atlassian.net/wiki/x/vAI')),
+          p({ type: 'inlineCard', attrs: { url: 'https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/701' } }),
+          p(link('c', 'https://x.atlassian.net/wiki/spaces/ENG/folder/900?atlOrigin=x')),
+          p(link('d', 'https://x.atlassian.net/wiki/spaces/tech/overview')),
+          p(link('e', 'https://x.atlassian.net/wiki/x/5wM')),
+          p(link('f', 'https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/703')),
+          p(link('g', 'https://x.atlassian.net/wiki/spaces/OPS/whiteboard/5')),
+        ),
+      },
+    ],
+  },
   '100': { title: 'Home', versions: [{ number: 1, adf: doc(macro('extension', 'recently-updated', { max: '5' }), macro('extension', 'contributors', { scope: 'descendants', limit: '10' })) }] },
 };
 
@@ -64,6 +82,8 @@ class FakeSophia implements SophiaApi {
   map = new Map<string, string>();
   /** page id → the versions Sophia has now (oldest first). */
   stored = new Map<string, { title: string; body: string }[]>();
+  /** Sophia page ids that are in the trash. */
+  trashed = new Set<string>();
   /** When set, the bodies route answers this. */
   failBodies: Error | null = null;
 
@@ -79,7 +99,7 @@ class FakeSophia implements SophiaApi {
       return answer((query?.sourceIds as string[]).filter((id) => this.map.has(`${type}:${id}`)).map((id) => ({ sourceId: id, entityId: this.map.get(`${type}:${id}`) })));
     }
     let match = /^\/pages\/([^/]+)$/.exec(path);
-    if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '' });
+    if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '', trashedAt: this.trashed.has(match[1]) ? '2026-01-01T00:00:00.000Z' : null });
     match = /^\/pages\/([^/]+)\/versions$/.exec(path);
     if (match) return answer((this.stored.get(match[1]) ?? []).map((v, index) => ({ version: index + 1, title: v.title, author: { id: 'u', displayName: 'U' }, authoredAt: '2020-01-01T00:00:00.000Z', current: false })));
     match = /^\/pages\/([^/]+)\/versions\/(\d+)$/.exec(path);
@@ -194,6 +214,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     sophiaApi.map.clear();
     sophiaApi.stored.clear();
     sophiaApi.failBodies = null;
+    sophiaApi.trashed.clear();
     seen = [];
   });
 
@@ -264,6 +285,37 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.deepEqual(sophiaApi.writes()[0].body, { versions: [{ title: 'Lost include', body: '' }] });
     assert.match(result.text, /macro include ×1/);
     assert.match(result.text, /page not found: Missing, dropped/);
+  });
+
+  it('tiny, editor, folder and space links to imported pages become internal links; the rest keep their URL with a warning', async () => {
+    seed('702', [{ title: 'Links', body: 'old' }]);
+    for (const id of ['700', '701', '900', '100', '703']) sophiaApi.map.set(`confluence_page:${id}`, importId('confluence_page', id));
+    sophiaApi.trashed.add(importId('confluence_page', '703'));
+    const internal = (id: string) => `/sophia/spaces/ENGX/pages/${importId('confluence_page', id)}`;
+    const expected = [
+      `[a](${internal('700')})`,
+      `[Lost include](${internal('701')})`,
+      `[c](${internal('900')})`,
+      `[d](${internal('100')})`,
+      '[e](https://x.atlassian.net/wiki/x/5wM)',
+      '[f](https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/703)',
+      '[g](https://x.atlassian.net/wiki/spaces/OPS/whiteboard/5)',
+    ].join('\n\n');
+    const dry = await call({ content_id: '702', dry_run: true });
+    assert.equal(dry.isError, false, dry.text);
+    assert.match(dry.text, /DRY RUN, nothing was written: 1 of 1 version\(s\) would change/);
+    assert.match(dry.text, /tiny link ×1/);
+    assert.match(dry.text, /editor link ×1/);
+    assert.match(dry.text, /tiny link: https:\/\/x\.atlassian\.net\/wiki\/x\/5wM \(page 999 not imported\)/);
+    assert.match(dry.text, /editor link: https:\/\/x\.atlassian\.net\/wiki\/spaces\/ENG\/pages\/edit-v2\/703 \(page 703 not imported\)/);
+    assert.equal(sophiaApi.writes().length, 0);
+    const lookups = sophiaApi.calls.filter((c) => c.path === '/import/map' || /^\/pages\/[^/]+$/.test(c.path));
+    assert.ok(lookups.length > 0, 'the targets were looked up in Sophia');
+    assert.ok(seen.some((s) => s.url.startsWith('/wiki/api/v2/spaces?keys=tech')), 'the space key was looked up in Confluence');
+    const written = await call({ content_id: '702' });
+    assert.equal(written.isError, false, written.text);
+    assert.deepEqual(sophiaApi.writes()[0].body, { versions: [{ title: 'Links', body: expected }] });
+    assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 
   it('a different number of versions is reported and nothing is written', async () => {
