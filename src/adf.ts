@@ -1458,6 +1458,28 @@ export function adfIncludeTargets(doc: unknown): Set<string> {
   return found;
 }
 
+/**
+ * The names the mentions that DO carry one give each accountId, as the converter writes them in the token label
+ * (the leading @ and the characters a label cannot hold removed).
+ */
+export function adfMentionTexts(doc: unknown): Map<string, Set<string>> {
+  const texts = new Map<string, Set<string>>();
+  const walk = (node: AdfNode | null | undefined, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 500) return;
+    if (node.type === 'mention' && typeof node.attrs?.id === 'string') {
+      const label = tokenLabel(String(node.attrs.text ?? '').replace(/^@/, '').trim());
+      if (label) {
+        const set = texts.get(node.attrs.id) ?? new Set<string>();
+        set.add(label);
+        texts.set(node.attrs.id, set);
+      }
+    }
+    for (const child of node.content ?? []) walk(child, depth + 1);
+  };
+  walk(parseAdf(doc), 0);
+  return texts;
+}
+
 /** Every accountId mentioned in an ADF document (the people the import must be able to map); onlyWithoutText keeps those whose mention carries no name. */
 export function adfAccountIds(doc: unknown, onlyWithoutText = false): Set<string> {
   const ids = new Set<string>();

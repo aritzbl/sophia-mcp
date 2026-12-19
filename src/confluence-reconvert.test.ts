@@ -10,11 +10,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SophiaApiError } from './client.js';
 import type { SophiaApi } from './client.js';
-import { registerConfluenceTools } from './confluence-tools.js';
+import { keepSophiaMentionNames, registerConfluenceTools } from './confluence-tools.js';
 import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import { Sophia } from './sophia.js';
 
+const ANA = '0a0a0a0a-0000-4000-8000-000000000001';
 const doc = (...content: unknown[]) => JSON.stringify({ type: 'doc', version: 1, content });
 const p = (...content: unknown[]) => ({ type: 'paragraph', content });
 const t = (text: string) => ({ type: 'text', text });
@@ -57,6 +58,13 @@ const CONFLUENCE: Record<string, { title: string; versions: { number: number; ad
           p(link('g', 'https://x.atlassian.net/wiki/spaces/OPS/whiteboard/5')),
         ),
       },
+    ],
+  },
+  '704': {
+    title: 'Mentions',
+    versions: [
+      { number: 1, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } })) },
+      { number: 2, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } }, t(' y '), { type: 'mention', attrs: { id: 'acc1', text: '@Ana' } })) },
     ],
   },
   '100': { title: 'Home', versions: [{ number: 1, adf: doc(macro('extension', 'recently-updated', { max: '5' }), macro('extension', 'contributors', { scope: 'descendants', limit: '10' })) }] },
@@ -155,6 +163,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
       return list([{ id: '910', title: 'Gatekeeper', _links: { webui: '/spaces/OPS/pages/910/Gatekeeper' } }]);
     }
     if (path === '/wiki/api/v2/pages') return list([]);
+    if (path === '/wiki/rest/api/user') return answer(200, { displayName: 'Ana Gómez (Unlicensed)' });
     if (path === '/wiki/api/v2/folders/900') return answer(200, { id: '900', title: 'Docs', parentId: null, parentType: null });
     const match = /^\/wiki\/api\/v2\/pages\/(\d+)(\/versions|\/attachments)?$/.exec(path);
     const page = match ? CONFLUENCE[match[1]] : undefined;
@@ -192,7 +201,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     const port = (confluence.address() as AddressInfo).port;
     const folder = await mkdtemp(join(tmpdir(), 'sophia-mcp-reconvert-'));
     mappingPath = join(folder, 'mapping.json');
-    await writeFile(mappingPath, JSON.stringify({ people: {}, spaces: { ENG: 'ENGX' }, jiraKeys: {} }));
+    await writeFile(mappingPath, JSON.stringify({ people: { acc1: ANA }, spaces: { ENG: 'ENGX' }, jiraKeys: {} }));
     sophiaApi = new FakeSophia();
     const server = new McpServer({ name: 'sophia', version: 'test' });
     registerConfluenceTools(server, new Sophia(sophiaApi, 'https://w.test/sophia'), {
@@ -318,6 +327,22 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 
+  it('mentions without a name keep the name Sophia shows, not the one Confluence answers today', async () => {
+    seed('704', [{ title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA})` }, { title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA}) y @[Ana](user:${ANA})` }]);
+    const dry = await call({ content_id: '704', dry_run: true });
+    assert.equal(dry.isError, false, dry.text);
+    assert.match(dry.text, /0 of 2 version\(s\) would change/);
+    sophiaApi.stored.set(importId('confluence_page', '704'), [{ title: 'Mentions', body: 'stale' }, { title: 'Mentions', body: 'stale' }]);
+    const fresh = await call({ content_id: '704' });
+    assert.equal(fresh.isError, false, fresh.text);
+    assert.deepEqual(sophiaApi.writes()[0].body, {
+      versions: [
+        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA})` },
+        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA}) y @[Ana](user:${ANA})` },
+      ],
+    }, 'a body that shows no name for the person: the Confluence name is used');
+  });
+
   it('a different number of versions is reported and nothing is written', async () => {
     seed('700', [{ title: 'a', body: '1' }, { title: 'b', body: '2' }, { title: 'c', body: '3' }]);
     const result = await call({ content_id: '700' });
@@ -366,5 +391,34 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(result.isError, true);
     assert.match((result.content as { text: string }[])[0].text, /Confluence is not configured/);
     await bare.close();
+  });
+});
+
+describe('keepSophiaMentionNames', () => {
+  const U = '0a0a0a0a-0000-4000-8000-000000000002';
+  const mention = (id: string, text?: string) => ({ type: 'mention', attrs: text === undefined ? { id } : { id, text } });
+  const silent = { type: 'doc', content: [p(mention('acc1'))] };
+  const both = { type: 'doc', content: [p(mention('acc1'), mention('acc1', '@Juan'))] };
+
+  it('uses the label Sophia shows for a person mentioned without a name', () => {
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'juan pérez' }, [`hola @[Juan Pérez](user:${U})`], { acc1: U }, [silent]), { acc1: 'Juan Pérez' });
+    assert.deepEqual(keepSophiaMentionNames({}, [`@[Juan Pérez](user:${U.toUpperCase()})`], { acc1: U }, [silent]), { acc1: 'Juan Pérez' }, 'no name from Confluence, ids in any case');
+  });
+
+  it('leaves out the names of mentions that carry one, unless nothing else is left', () => {
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'X (Unlicensed)' }, [`@[Juan](user:${U}) @[Juan Pérez](user:${U})`], { acc1: U }, [both]), { acc1: 'Juan Pérez' });
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'X (Unlicensed)' }, [`@[Juan](user:${U})`], { acc1: U }, [both]), { acc1: 'Juan' });
+  });
+
+  it('keeps the Confluence name when Sophia shows it too; else the most used, newest first on a tie', () => {
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan P' }, [`@[Juan P](user:${U})`, `@[Juan Pérez](user:${U}) @[Juan Pérez](user:${U})`], { acc1: U }, [silent]), { acc1: 'Juan P' });
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Z' }, [`@[Viejo](user:${U})`, `@[Nuevo](user:${U})`], { acc1: U }, [silent]), { acc1: 'Nuevo' });
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Z' }, [`@[A](user:${U}) @[A](user:${U})`, `@[B](user:${U})`], { acc1: U }, [silent]), { acc1: 'A' });
+  });
+
+  it('changes nothing for a person who is not mapped, not shown in Sophia or mentioned only with a name', () => {
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan' }, [`@[Otro](user:${U})`], {}, [silent]), { acc1: 'Juan' });
+    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan' }, ['sin menciones'], { acc1: U }, [silent]), { acc1: 'Juan' });
+    assert.deepEqual(keepSophiaMentionNames({}, [`@[Juan Pérez](user:${U})`], { acc1: U }, [{ type: 'doc', content: [p(mention('acc1', '@Juan'))] }]), {});
   });
 });

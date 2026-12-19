@@ -2,7 +2,7 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { adfAccountIds, adfCardPageIds, adfIncludeTargets, adfLinkRefs, adfToMarkdown, escapeText, warningKind } from './adf.js';
+import { adfAccountIds, adfCardPageIds, adfIncludeTargets, adfLinkRefs, adfMentionTexts, adfToMarkdown, escapeText, warningKind } from './adf.js';
 import type { AdfContext, IncludeTarget, LinkedPage } from './adf.js';
 import { absolutePath, importAttachment } from './attachments.js';
 import type { PreparedFile } from './attachments.js';
@@ -393,6 +393,53 @@ async function mentionNames(client: ConfluenceClient, mapping: Mapping, docs: un
   return names;
 }
 
+const MENTION_TOKEN = /@\[([^\]]*)\]\(user:([0-9a-fA-F-]{36})\)/g;
+
+/**
+ * For a reconversion: the names of the people mentioned WITHOUT a name in Confluence, as the stored Sophia bodies already
+ * show them. At import time those names were asked to Confluence, which may answer something else today for the same
+ * account (for example "Name (Unlicensed)" once the account loses its licence), and a reconversion must not rewrite every
+ * version for that. For each such person who is mapped, the label Sophia has for their user, leaving out the names that
+ * mentions WITH a name give them (those are not the asked name), unless nothing else is left: the current Confluence name
+ * when it is one of them, else the most used (newest versions first on a tie). A person Sophia shows nowhere keeps the
+ * Confluence name.
+ */
+export function keepSophiaMentionNames(
+  asked: Readonly<Record<string, string>>,
+  storedBodies: readonly string[],
+  people: Readonly<Record<string, string>>,
+  docs: readonly unknown[],
+): Record<string, string> {
+  const labels = new Map<string, Map<string, number>>();
+  for (const body of [...storedBodies].reverse()) {
+    for (const match of body.matchAll(MENTION_TOKEN)) {
+      const userId = match[2].toLowerCase();
+      const counts = labels.get(userId) ?? new Map<string, number>();
+      counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+      labels.set(userId, counts);
+    }
+  }
+  const explicit = new Map<string, Set<string>>();
+  const silent = new Set<string>();
+  for (const doc of docs) {
+    for (const id of adfAccountIds(doc, true)) silent.add(id);
+    for (const [id, texts] of adfMentionTexts(doc)) for (const text of texts) (explicit.get(id) ?? explicit.set(id, new Set()).get(id)!).add(text);
+  }
+  const names: Record<string, string> = { ...asked };
+  for (const accountId of silent) {
+    const userId = people[accountId]?.toLowerCase();
+    const counts = userId ? labels.get(userId) : undefined;
+    if (!counts) continue;
+    const others = [...counts].filter(([label]) => !explicit.get(accountId)?.has(label));
+    const candidates = others.length > 0 ? others : [...counts];
+    const current = asked[accountId];
+    if (current !== undefined && candidates.some(([label]) => label === current)) continue;
+    // Map order is first seen, newest version first; sort is stable, so a tie keeps that order.
+    names[accountId] = [...candidates].sort((a, b) => b[1] - a[1])[0][0];
+  }
+  return names;
+}
+
 const megabytes = (bytes: number) => `${Math.round((bytes / MB) * 10) / 10} MB`;
 
 /** "toc ×3" lines, biggest first. */
@@ -659,7 +706,7 @@ export function registerConfluenceTools(server: McpServer, sophia: Sophia, confi
       title: 'Convert an imported Confluence page again (import)',
       description:
         NEEDS_CONFLUENCE +
-        'Needs a Sophia token with the import:write scope whose owner is a global admin. For a page that was imported with an older converter (for example a space home that lost its recently-updated list, or a page whose tiny, editor, folder or space links were left as Confluence URLs because their targets were not imported yet): reads the page and ALL its versions from Confluence again, converts them with the current converter and replaces the body of every Sophia version in place with PUT /import/pages/:id/bodies. Authors, dates, version numbers, titles, comments, files, labels, cover, icon, archived state and position do not change, and nothing is purged. The title of each Sophia version is kept as it is. It refuses, writing nothing, when the page is a folder, is not imported, has a different number of versions in Confluence and in Sophia, or when Sophia answers 409 IMPORT_PAGE_NOT_RECONVERTIBLE (the page was not created by the import, or somebody saved a version in Sophia after it). dry_run writes nothing: it converts, compares each version with the body Sophia has now and says which versions would change, with the conversion warnings. Idempotent: running it twice leaves the same bodies. mapping_path is the same file import_confluence_page takes (people, spaces, jiraKeys).',
+        'Needs a Sophia token with the import:write scope whose owner is a global admin. For a page that was imported with an older converter (for example a space home that lost its recently-updated list, or a page whose tiny, editor, folder or space links were left as Confluence URLs because their targets were not imported yet): reads the page and ALL its versions from Confluence again, converts them with the current converter and replaces the body of every Sophia version in place with PUT /import/pages/:id/bodies. Authors, dates, version numbers, titles, comments, files, labels, cover, icon, archived state and position do not change, and nothing is purged. Mentions that carry no name in Confluence keep the name the Sophia body already shows (Confluence may answer another name today, such as "Name (Unlicensed)"), so they do not change either. The title of each Sophia version is kept as it is. It refuses, writing nothing, when the page is a folder, is not imported, has a different number of versions in Confluence and in Sophia, or when Sophia answers 409 IMPORT_PAGE_NOT_RECONVERTIBLE (the page was not created by the import, or somebody saved a version in Sophia after it). dry_run writes nothing: it converts, compares each version with the body Sophia has now and says which versions would change, with the conversion warnings. Idempotent: running it twice leaves the same bodies. mapping_path is the same file import_confluence_page takes (people, spaces, jiraKeys).',
       inputSchema: {
         content_id: z.string().trim().regex(/^\d+$/, 'A Confluence page id is a number.').describe('Confluence page id (the page must already be imported).'),
         mapping_path: z.string().trim().min(1).max(1024).describe('Path of the mapping JSON file: {"people": {accountId: sophiaUserUuid}, "spaces": {CONFLUENCE_KEY: SOPHIA_KEY}, "jiraKeys": {JIRA_KEY: KANBIO_KEY}}.'),
@@ -734,7 +781,14 @@ async function reconvertPage(sophia: Sophia, config: ToolConfig, input: Reconver
   const bodies = await mapLimit(versions, client.concurrency, (version) => client.pageVersion(input.content_id, version.number));
   const attachments = await client.attachments(input.content_id);
   const docs = bodies.map((body) => body.adf);
-  const names = await mentionNames(client, mapping, docs);
+  // The bodies Sophia has now: the dry run compares with them, and mentions keep the names they show.
+  const current = await mapLimit(stored, Math.min(2, client.concurrency), (version) => sophia.version(pageId, version.version));
+  const names = keepSophiaMentionNames(
+    await mentionNames(client, mapping, docs),
+    current.map((version) => version.body ?? ''),
+    mapping.people,
+    docs,
+  );
   const pageTitles = await linkTitles(client, docs, warnings);
   const sophiaSpace = sophiaPage.space.key;
   const includeTargets = await resolveIncludes(client, docs, {
@@ -765,7 +819,6 @@ async function reconvertPage(sophia: Sophia, config: ToolConfig, input: Reconver
 
   // 4. Dry run: compare with what Sophia has now, write nothing.
   if (input.dry_run) {
-    const current = await mapLimit(stored, client.concurrency, (version) => sophia.version(pageId, version.version));
     const changed = payload.flatMap((item, index) => (sameBody(current[index].body, item.body) ? [] : [index]));
     return [
       head,
