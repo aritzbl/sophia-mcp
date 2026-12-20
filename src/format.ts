@@ -30,10 +30,15 @@ export function when(iso: string | null | undefined): string {
 }
 
 export function spaceLine(space: Space): string {
-  const role = space.myRole ? `your role: ${space.myRole}` : 'not a member';
   const archived = space.archivedAt ? ' · ARCHIVED' : '';
+  if (space.locked) {
+    return `${space.key} · ${space.name} · PROTECTED · LOCKED: only the name is visible; the content needs the user to unlock it with the space password in the browser${archived}`;
+  }
+  const role = space.myRole ? `your role: ${space.myRole}` : 'not a member';
+  const protectedMark = space.protected ? ' · PROTECTED · unlocked' : '';
+  const members = space.memberCount === null || space.memberCount === undefined ? '' : ` · ${space.memberCount} members`;
   const description = space.description ? ` — ${truncate(oneLine(space.description), 120)}` : '';
-  return `${space.key} · ${space.name} · ${role} · ${space.memberCount} members${archived}${description}`;
+  return `${space.key} · ${space.name} · ${role}${members}${protectedMark}${archived}${description}`;
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();

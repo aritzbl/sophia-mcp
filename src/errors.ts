@@ -91,6 +91,31 @@ export function describeError(error: unknown): string {
       return 'The page is not archived (409): there is nothing to unarchive.';
     case 'PAGE_IN_TRASH':
       return 'The page is in the trash (409). Restore it in the web app first.';
+    case 'SPACE_LOCKED': {
+      const key = typeof error.params.spaceKey === 'string' ? error.params.spaceKey : 'this space';
+      const link = typeof error.params.unlockUrl === 'string' ? error.params.unlockUrl : '';
+      if (link) {
+        return `The space ${key} is protected with a password and is locked for this token (403). Give the user this exact link: ${link} . They open it in the browser, sign in if asked, and type the space password THERE (never in this chat, and never ask them for the password). That unlocks the space for this token for about an hour. Wait until the user confirms they unlocked it, then retry the same call. Do not retry before that.`;
+      }
+      if (error.details.reason === 'mcp_disabled') {
+        return `The space ${key} is protected with a password and its owners do not allow MCP access to it (403), so this token cannot open it and there is no unlock link. Do not retry. Tell the user: an owner of the space can turn on "Permitir acceso por MCP" in the space settings (Protección); until then the space can only be read in the web app.`;
+      }
+      return `The space ${key} is protected with a password and is locked (403). Do not retry. The user has to unlock it in the web app; the password is typed in the browser, never in this chat.`;
+    }
+    case 'SPACE_MCP_ACCESS_DISABLED':
+      return 'The owners of this protected space do not allow MCP access to it (409), so a token cannot unlock it. Do not retry. An owner can turn on "Permitir acceso por MCP" in the space settings (Protección).';
+    case 'SPACE_PASSWORD_INCORRECT': {
+      const left = Number(error.params.attemptsLeft);
+      return `The space password was wrong (400)${Number.isFinite(left) ? `: ${left} attempt(s) left before the space locks the user out for a while` : ''}. This is typed by the user in the browser, never through this server: do not ask for the password; tell the user to try again there.`;
+    }
+    case 'SPACE_UNLOCK_TOO_MANY_ATTEMPTS': {
+      const minutes = Number(error.params.minutes);
+      return `Too many wrong passwords for this space (429): the user cannot try again${minutes > 0 ? ` for about ${minutes} minute(s)` : ' for a while'}. Do not retry; tell the user to wait, or to ask an owner of the space.`;
+    }
+    case 'SPACE_NOT_OWNER':
+      return 'Permission denied (403): only the owners of this protected space can do this (password, MCP access, owners). The user has to ask an owner, or do it in the web app if they are one.';
+    case 'SPACE_NOT_PROTECTED':
+      return 'This space has no password (409), so there is nothing to unlock or remove.';
     case 'SPACE_KEY_IN_USE':
       return 'A space with that key already exists (409). Use another key, or import_create_space with the same sourceId to get the existing one.';
     case 'SPACE_KEY_INVALID':

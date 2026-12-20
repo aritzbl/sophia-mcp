@@ -69,7 +69,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'List spaces',
       description:
-        'List the spaces you can see, with their key (used by the other tools), your role in each (viewer < editor < admin) and member count. Archived spaces are read-only and only listed when asked.',
+        'List the spaces you can see, with their key (used by the other tools), your role in each (viewer < editor < admin) and member count. Protected spaces (password) are marked PROTECTED; a LOCKED one shows only its name until the user unlocks it in the browser (see SPACE_LOCKED). Archived spaces are read-only and only listed when asked.',
       inputSchema: {
         search: z.string().trim().max(200).optional().describe('Text in the name or key.'),
         archived: z
@@ -117,7 +117,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Get a page',
       description:
-        'Read a page: title, version, URL, breadcrumbs, labels and the body as Sophia Markdown (exact text, to edit and send back with update_page). Long bodies are cut at max_chars: continue with offset, and never save a cut body. With version, reads that older version; with history, lists all versions. ' +
+        'Read a page: title, version, URL, breadcrumbs, labels and the body as Sophia Markdown (exact text, to edit and send back with update_page). In a protected space that is locked it answers SPACE_LOCKED with a link for the user to unlock it in the browser (never ask for the password). Long bodies are cut at max_chars: continue with offset, and never save a cut body. With version, reads that older version; with history, lists all versions. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         page_id: pageIdSchema,
@@ -182,7 +182,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Search pages',
       description:
-        'Search page titles and text (prefix match) in the spaces you can see, newest first. One line per hit: title · space · page id · updated · plain-text snippet. Use get_page for the whole page. Archived pages (read-only) are left out unless include_archived is true; those hits are marked ARCHIVED.',
+        'Search page titles and text (prefix match) in the spaces you can see, newest first; protected spaces the user has not unlocked for this token are silently left out (list_spaces shows which are LOCKED). One line per hit: title · space · page id · updated · plain-text snippet. Use get_page for the whole page. Archived pages (read-only) are left out unless include_archived is true; those hits are marked ARCHIVED.',
       inputSchema: {
         query: z.string().trim().min(1).max(200),
         space_key: spaceKeySchema.optional(),
@@ -222,7 +222,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Create a page',
       description:
-        'Create a page in a space (needs editor role there), at the root or under a parent page. Returns its id, version 1 and URL. To add files, create the page first, then upload_attachment and update_page. ' +
+        'Create a page in a space (needs editor role there), at the root or under a parent page. Returns its id, version 1 and URL. In a locked protected space it answers SPACE_LOCKED with a link the user opens to unlock it (never ask for the password). To add files, create the page first, then upload_attachment and update_page. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         space_key: spaceKeySchema,
@@ -248,7 +248,7 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
     {
       title: 'Update a page',
       description:
-        'Save a new version of a page (needs editor role). Always read the page first (get_page) and send the version you read: if someone saved in between, Sophia answers 409 and you must re-read, merge their changes with yours and save again with the new version. Send the COMPLETE new body (it replaces the old one); title and body are each optional, the one you omit stays as it is. ' +
+        'Save a new version of a page (needs editor role; a locked protected space answers SPACE_LOCKED with an unlock link for the user, never ask for the password). Always read the page first (get_page) and send the version you read: if someone saved in between, Sophia answers 409 and you must re-read, merge their changes with yours and save again with the new version. Send the COMPLETE new body (it replaces the old one); title and body are each optional, the one you omit stays as it is. ' +
         MARKDOWN_GUIDE,
       inputSchema: {
         page_id: pageIdSchema,

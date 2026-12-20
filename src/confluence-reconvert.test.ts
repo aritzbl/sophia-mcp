@@ -92,6 +92,8 @@ class FakeSophia implements SophiaApi {
   stored = new Map<string, { title: string; body: string }[]>();
   /** Sophia page ids that are in the trash. */
   trashed = new Set<string>();
+  /** Sophia page ids in a protected space the token has not unlocked. */
+  locked = new Set<string>();
   /** When set, the bodies route answers this. */
   failBodies: Error | null = null;
 
@@ -107,6 +109,9 @@ class FakeSophia implements SophiaApi {
       return answer((query?.sourceIds as string[]).filter((id) => this.map.has(`${type}:${id}`)).map((id) => ({ sourceId: id, entityId: this.map.get(`${type}:${id}`) })));
     }
     let match = /^\/pages\/([^/]+)$/.exec(path);
+    if (match && this.locked.has(match[1])) {
+      throw new SophiaApiError(403, 'The space ENGX is protected with a password and is locked', 'SPACE_LOCKED', { spaceKey: 'ENGX', unlockUrl: 'https://w.test/spaces/ENGX/unlock?token=t' });
+    }
     if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '', trashedAt: this.trashed.has(match[1]) ? '2026-01-01T00:00:00.000Z' : null });
     match = /^\/pages\/([^/]+)\/versions$/.exec(path);
     if (match) return answer((this.stored.get(match[1]) ?? []).map((v, index) => ({ version: index + 1, title: v.title, author: { id: 'u', displayName: 'U' }, authoredAt: '2020-01-01T00:00:00.000Z', current: false })));
@@ -325,6 +330,20 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(written.isError, false, written.text);
     assert.deepEqual(sophiaApi.writes()[0].body, { versions: [{ title: 'Links', body: expected }] });
     assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
+  });
+
+  it('a link target in a locked space keeps its Confluence URL with a specific warning and does not break the conversion', async () => {
+    seed('702', [{ title: 'Links', body: 'old' }]);
+    for (const id of ['700', '701', '900', '100']) sophiaApi.map.set(`confluence_page:${id}`, importId('confluence_page', id));
+    sophiaApi.locked.add(importId('confluence_page', '700'));
+    const dry = await call({ content_id: '702', dry_run: true });
+    sophiaApi.locked.clear();
+    assert.equal(dry.isError, false, dry.text);
+    assert.match(dry.text, /link target in a locked space ×1/);
+    assert.match(dry.text, /link target in a locked space: 700/);
+    assert.ok(!/unlockUrl|unlock\?token/.test(dry.text), 'the warning carries no unlock link');
+    assert.ok(!/link target unreadable/.test(dry.text));
+    assert.equal(sophiaApi.writes().length, 0);
   });
 
   it('mentions keep the names Sophia shows (per version), not the ones Confluence gives today', async () => {

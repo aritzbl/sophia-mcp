@@ -5,6 +5,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { NETWORK_ERROR, SophiaApi, SophiaApiError, SophiaClient, readConfig } from './client.js';
 import { describeError } from './errors.js';
+import { spaceLine } from './format.js';
 import { IMPORT_NAMESPACE, importId, uuidv5 } from './ids.js';
 import { chunkVersions } from './chunks.js';
 import { Sophia, ToolInputError } from './sophia.js';
@@ -82,6 +83,46 @@ describe('Version chunks', () => {
     assert.deepEqual(chunkVersions(big, 500, 1000).map((c) => c.length), [1, 1, 1]);
     assert.throws(() => chunkVersions([v(1, 5000)], 500, 1000), /Shorten its body/);
     assert.deepEqual(chunkVersions([]), []);
+  });
+});
+
+describe('Protected spaces', () => {
+  const url = 'https://w.test/spaces/ENG/unlock?token=abc';
+  it('SPACE_LOCKED with a link: gives the exact link, never asks for the password, says it lasts an hour', () => {
+    const message = describeError(new SophiaApiError(403, 'locked', 'SPACE_LOCKED', { spaceKey: 'ENG', unlockUrl: url }));
+    assert.ok(message.includes(url));
+    assert.match(message, /ENG/);
+    assert.match(message, /type the space password THERE \(never in this chat/);
+    assert.match(message, /about an hour/);
+    assert.match(message, /confirms/);
+    assert.match(message, /never ask them for the password/);
+  });
+
+  it('SPACE_LOCKED without a link and mcp_disabled: owners do not allow MCP, no retry', () => {
+    const message = describeError(new SophiaApiError(403, 'locked', 'SPACE_LOCKED', { spaceKey: 'ENG' }, { reason: 'mcp_disabled' }));
+    assert.match(message, /do not allow MCP access/);
+    assert.match(message, /Permitir acceso por MCP/);
+    assert.match(message, /Do not retry/);
+    assert.ok(!/https?:/.test(message));
+  });
+
+  it('explains the other protected-space codes', () => {
+    assert.match(describeError(new SophiaApiError(409, 'x', 'SPACE_MCP_ACCESS_DISABLED')), /Permitir acceso por MCP/);
+    const wrong = describeError(new SophiaApiError(400, 'x', 'SPACE_PASSWORD_INCORRECT', { attemptsLeft: 2 }));
+    assert.match(wrong, /2 attempt\(s\) left/);
+    assert.match(wrong, /do not ask for the password/);
+    assert.match(describeError(new SophiaApiError(429, 'x', 'SPACE_UNLOCK_TOO_MANY_ATTEMPTS', { minutes: 15 })), /15 minute/);
+    assert.match(describeError(new SophiaApiError(403, 'x', 'SPACE_NOT_OWNER')), /only the owners/);
+  });
+
+  it('spaceLine marks protected spaces and shows locked ones by name only', () => {
+    const base = { id: 's', key: 'SEC', name: 'Secret', archivedAt: null };
+    const locked = spaceLine({ ...base, description: '', myRole: 'viewer', memberCount: null, protected: true, locked: true });
+    assert.match(locked, /^SEC · Secret · PROTECTED · LOCKED/);
+    assert.ok(!/members|your role|null/.test(locked));
+    const open = spaceLine({ ...base, description: 'Plans', myRole: 'admin', memberCount: 3, protected: true, locked: false });
+    assert.equal(open, 'SEC · Secret · your role: admin · 3 members · PROTECTED · unlocked — Plans');
+    assert.equal(spaceLine({ ...base, description: '', myRole: 'editor', memberCount: 2 }), 'SEC · Secret · your role: editor · 2 members');
   });
 });
 
@@ -184,6 +225,8 @@ class FakeApi implements SophiaApi {
   labels: string[] | null | undefined = ['howto', 'runbook'];
   pageOverride: Record<string, unknown> = {};
   spaceCount = 3;
+  /** Adds a protected space that is locked and one that is unlocked to the list. */
+  withProtected = false;
   archiveRows: unknown[] = [];
 
   private record(method: string, path: string, extra: Partial<Call>) {
@@ -196,12 +239,18 @@ class FakeApi implements SophiaApi {
     const answer = (value: unknown) => value as never;
     if (path === '/users/me')
       return answer({ id: U1, email: 'ana@example.test', firstName: 'Ana', lastName: 'Perez', displayName: 'Ana Perez', role: 'admin' });
-    if (path === '/spaces')
-      return answer(
-        Array.from({ length: this.spaceCount }, (_, i) => ({
-          id: `s${i}`, key: `SP${i}`, name: `Space ${i}`, description: 'd'.repeat(300), archivedAt: null, myRole: 'editor', memberCount: 4,
-        })),
-      );
+    if (path === '/spaces') {
+      const rows: Record<string, unknown>[] = Array.from({ length: this.spaceCount }, (_, i) => ({
+        id: `s${i}`, key: `SP${i}`, name: `Space ${i}`, description: 'd'.repeat(300), archivedAt: null, myRole: 'editor', memberCount: 4,
+      }));
+      if (this.withProtected) {
+        rows.push(
+          { id: 'sl', key: 'LOCK', name: 'Locked one', description: '', archivedAt: null, myRole: 'viewer', memberCount: null, protected: true, locked: true, unlockExpiresAt: null },
+          { id: 'su', key: 'OPEN', name: 'Open one', description: 'Plans', archivedAt: null, myRole: 'editor', memberCount: 2, protected: true, locked: false, mcpAccessAllowed: true, unlockExpiresAt: '2026-12-19T12:00:00Z' },
+        );
+      }
+      return answer(rows);
+    }
     if (path === '/spaces/ENG/tree')
       return answer([
         { id: P2, parentPageId: null, title: 'Home', position: 0, updatedAt: '2026-11-01T00:00:00Z' },
@@ -324,6 +373,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
     api.labels = ['howto', 'runbook'];
     api.pageOverride = {};
     api.spaceCount = 3;
+    api.withProtected = false;
     api.archiveRows = [];
   });
 
@@ -433,6 +483,16 @@ describe('Tools, through an MCP client, with a fake API', () => {
     const rest = await call('get_page', { page_id: P1, offset: 1000, max_chars: 5000 });
     assert.match(rest.text, /characters 1000–2500 of 2500 ---/);
     assert.ok(!/CUT/.test(rest.text));
+  });
+
+  it('list_spaces marks protected spaces and shows the locked one by name only', async () => {
+    api.spaceCount = 1;
+    api.withProtected = true;
+    const lines = (await call('list_spaces')).text.split('\n');
+    assert.equal(lines.length, 3);
+    assert.match(lines[1], /^LOCK · Locked one · PROTECTED · LOCKED/);
+    assert.ok(!/members|your role/.test(lines[1]));
+    assert.equal(lines[2], 'OPEN · Open one · your role: editor · 2 members · PROTECTED · unlocked — Plans');
   });
 
   it('caps long lists with a notice', async () => {
