@@ -1,6 +1,6 @@
 {
   "name": "@sophia-wiki/mcp",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "MCP server for Sophia, the wiki: read, search and write pages, and migrate Confluence into Sophia from Claude, Cursor or any MCP client.",
   "license": "MIT",
   "repository": {

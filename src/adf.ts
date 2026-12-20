@@ -46,6 +46,29 @@ export interface AdfContext {
    * (see adfIncludeTargets); a macro whose target is missing here is dropped with a warning.
    */
   includeTargets?: ReadonlyMap<string, IncludeTarget>;
+  /**
+   * The Confluence pages and folders that are imported into Sophia, by Confluence content id, for the links that only say
+   * an id: tiny links (/wiki/x/…), editor links (pages/edit-v2/<id>), folder links and links to a space. The converter is
+   * synchronous, so the importer looks them up first (see adfLinkRefs); a link whose target is missing here keeps its
+   * Confluence URL, with a warning.
+   */
+  linkedPages?: ReadonlyMap<string, LinkedPage>;
+  /** Confluence space key → id of the space homepage, for links to a space (/wiki/spaces/KEY and /wiki/spaces/KEY/overview). */
+  spaceHomes?: ReadonlyMap<string, string>;
+  /**
+   * accountId → the name a mention of that person shows, winning over the text of the mention and over names. A
+   * reconversion passes the names the Sophia bodies already show: Confluence fills the text of a mention with the current
+   * name of the account when it exports a page, so it may differ from the one the import wrote (for example "Name (Unlicensed)").
+   */
+  keepNames?: Readonly<Record<string, string>>;
+}
+
+/** A Confluence page or folder that is imported into Sophia. */
+export interface LinkedPage {
+  /** Its Sophia path. */
+  href: string;
+  /** Its Sophia title: the text of a link card when Confluence gives none. */
+  title?: string;
 }
 
 /** The page an include macro points to. */
@@ -213,6 +236,79 @@ type LinkTarget =
 
 const PAGE_URL = /^\/wiki\/spaces\/([^/]+)\/pages\/(\d+)(?:\/([^/?#]*))?/;
 const JIRA_URL = /^\/browse\/([A-Za-z][A-Za-z0-9_]*)-(\d+)/;
+const TINY_URL = /^\/wiki\/x\/([A-Za-z0-9_-]{1,16})\/?$/;
+const EDIT_URL = /^\/wiki\/spaces\/[^/]+\/pages\/edit(?:-v2)?\/(\d+)(?:\/|$)/;
+const FOLDER_URL = /^\/wiki\/spaces\/[^/]+\/folder\/(\d+)(?:\/|$)/;
+const SPACE_URL = /^\/wiki\/spaces\/([^/]+)(?:\/overview)?\/?$/;
+
+/** A Confluence link that only names a content id or a space: the importer has to look it up before converting. */
+type ConfluenceRef = { kind: 'tiny' | 'edit' | 'folder'; id: string } | { kind: 'space'; key: string };
+
+/**
+ * The page id a tiny link (/wiki/x/<code>) stands for: the code is the id as little-endian bytes in URL-safe base64
+ * (`-` and `_` for `/` and `+`), with the trailing zero bytes cut. undefined when it is not a valid code.
+ */
+export function tinyLinkPageId(code: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]{1,16}$/.test(code)) return undefined;
+  let base64 = code.replace(/-/g, '/').replace(/_/g, '+');
+  while (base64.length % 4 !== 0) base64 += 'A';
+  const bytes = Buffer.from(base64, 'base64');
+  let id = 0n;
+  for (let index = bytes.length - 1; index >= 0; index--) id = id * 256n + BigInt(bytes[index]);
+  return id > 0n ? id.toString() : undefined;
+}
+
+function confluenceRef(pathname: string): ConfluenceRef | undefined {
+  const tiny = TINY_URL.exec(pathname);
+  if (tiny) {
+    const id = tinyLinkPageId(tiny[1]);
+    return id ? { kind: 'tiny', id } : undefined;
+  }
+  const edit = EDIT_URL.exec(pathname);
+  if (edit) return { kind: 'edit', id: edit[1] };
+  const folder = FOLDER_URL.exec(pathname);
+  if (folder) return { kind: 'folder', id: folder[1] };
+  const space = SPACE_URL.exec(pathname);
+  if (space) {
+    try {
+      const key = decodeURIComponent(space[1]);
+      return key ? { kind: 'space', key } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The URL of a link or a card on one of these origins, or undefined. */
+function siteUrl(raw: string, origins: readonly string[]): URL | undefined {
+  try {
+    const url = new URL(raw.trim());
+    return origins.includes(url.origin.toLowerCase()) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The raw URLs of the links (link marks) and link cards of a document. */
+function adfUrls(doc: unknown): string[] {
+  const urls: string[] = [];
+  const walk = (node: AdfNode | null | undefined, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 500) return;
+    for (const mark of node.marks ?? []) {
+      if (mark?.type === 'link' && typeof mark.attrs?.href === 'string') urls.push(mark.attrs.href);
+    }
+    if (node.type === 'inlineCard' || node.type === 'blockCard' || node.type === 'embedCard') {
+      const attrs = node.attrs ?? {};
+      const data = attrs.data as { url?: unknown } | undefined;
+      const raw = typeof attrs.url === 'string' ? attrs.url : typeof data?.url === 'string' ? data.url : '';
+      if (raw) urls.push(raw);
+    }
+    for (const child of node.content ?? []) walk(child, depth + 1);
+  };
+  walk(parseAdf(doc), 0);
+  return urls;
+}
 
 function decodeSlug(slug: string | undefined): string | undefined {
   if (!slug) return undefined;
@@ -456,9 +552,20 @@ class Renderer {
       this.warn(`link space assumed: page ${viewed}`);
       return { kind: 'url', href: pagePath(this.ctx.currentSpaceKey, importId('confluence_page', viewed)), pageId: viewed };
     }
-    if (url.pathname.startsWith('/wiki/x/')) {
-      this.warn(`tiny link: ${hrefOf(value).slice(0, 80)}`);
-    }
+    const ref = confluenceRef(url.pathname);
+    if (ref) return this.linkedPage(ref, value);
+    if (url.pathname.startsWith('/wiki/x/')) this.warn(`tiny link: ${hrefOf(value).slice(0, 80)} (invalid code)`);
+    return { kind: 'url', href: value };
+  }
+
+  /** A tiny, editor, folder or space link: the imported Sophia page it points to, or the Confluence URL with a warning. */
+  private linkedPage(ref: ConfluenceRef, value: string): LinkTarget {
+    const id = ref.kind === 'space' ? this.ctx.spaceHomes?.get(ref.key) : ref.id;
+    const page = id ? this.ctx.linkedPages?.get(id) : undefined;
+    if (id && page) return { kind: 'url', href: page.href, title: page.title, pageId: id };
+    const kind = { tiny: 'tiny link', edit: 'editor link', folder: 'folder link', space: 'space link' }[ref.kind];
+    const why = ref.kind === 'space' && !id ? `home of space ${ref.key} unknown` : `${ref.kind === 'folder' ? 'folder' : 'page'} ${id} not imported`;
+    this.warn(`${kind}: ${hrefOf(value).slice(0, 80)} (${why})`);
     return { kind: 'url', href: value };
   }
 
@@ -1254,7 +1361,7 @@ class Renderer {
 
   private mention(attrs: Record<string, unknown>): string {
     const id = typeof attrs.id === 'string' ? attrs.id : '';
-    const shown = String(attrs.text ?? '').replace(/^@/, '').trim() || this.ctx.names?.[id] || '';
+    const shown = this.ctx.keepNames?.[id] || String(attrs.text ?? '').replace(/^@/, '').trim() || this.ctx.names?.[id] || '';
     const userId = this.ctx.people[id];
     // A mapped person is never dropped: without any name the token says "user".
     const label = tokenLabel(shown) || (userId ? 'user' : '');
@@ -1374,6 +1481,24 @@ export function adfAccountIds(doc: unknown, onlyWithoutText = false): Set<string
 }
 
 /**
+ * What the tiny, editor, folder and space links (and link cards) of a document on the given site origins point to: the
+ * content ids (pages and folders) and the space keys. The importer looks them up (space homepages in Confluence, imported
+ * pages in Sophia) and passes the result as AdfContext.linkedPages and spaceHomes.
+ */
+export function adfLinkRefs(doc: unknown, siteOrigins: readonly string[]): { contentIds: Set<string>; spaceKeys: Set<string> } {
+  const origins = siteOrigins.map((origin) => origin.toLowerCase());
+  const contentIds = new Set<string>();
+  const spaceKeys = new Set<string>();
+  for (const raw of adfUrls(doc)) {
+    const url = siteUrl(raw, origins);
+    const ref = url ? confluenceRef(url.pathname) : undefined;
+    if (ref?.kind === 'space') spaceKeys.add(ref.key);
+    else if (ref) contentIds.add(ref.id);
+  }
+  return { contentIds, spaceKeys };
+}
+
+/**
  * Ids of the Confluence pages that link cards (inlineCard, blockCard, embedCard) of a document point to,
  * on the given site origins: the importer fetches their titles to use them as the link text.
  */
@@ -1391,7 +1516,8 @@ export function adfCardPageIds(doc: unknown, siteOrigins: readonly string[]): Se
         if (origins.includes(url.origin.toLowerCase())) {
           const page = PAGE_URL.exec(url.pathname);
           const viewed = url.pathname === '/wiki/pages/viewpage.action' ? url.searchParams.get('pageId') : null;
-          const id = page?.[2] ?? (viewed && /^\d+$/.test(viewed) ? viewed : undefined);
+          const ref = confluenceRef(url.pathname);
+          const id = page?.[2] ?? (viewed && /^\d+$/.test(viewed) ? viewed : undefined) ?? (ref && ref.kind !== 'space' && ref.kind !== 'folder' ? ref.id : undefined);
           if (id) ids.add(id);
         }
       } catch {

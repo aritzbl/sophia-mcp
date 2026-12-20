@@ -10,14 +10,16 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SophiaApiError } from './client.js';
 import type { SophiaApi } from './client.js';
-import { registerConfluenceTools } from './confluence-tools.js';
+import { keepSophiaMentionNames, registerConfluenceTools } from './confluence-tools.js';
 import { describeError } from './errors.js';
 import { importId } from './ids.js';
 import { Sophia } from './sophia.js';
 
+const ANA = '0a0a0a0a-0000-4000-8000-000000000001';
 const doc = (...content: unknown[]) => JSON.stringify({ type: 'doc', version: 1, content });
 const p = (...content: unknown[]) => ({ type: 'paragraph', content });
 const t = (text: string) => ({ type: 'text', text });
+const link = (text: string, href: string) => ({ type: 'text', text, marks: [{ type: 'link', attrs: { href } }] });
 const wrap = (adf: string) => ({ body: { atlas_doc_format: { representation: 'atlas_doc_format', value: adf } } });
 const macro = (type: string, key: string, params: Record<string, string> = {}) => ({
   type,
@@ -41,6 +43,30 @@ const CONFLUENCE: Record<string, { title: string; versions: { number: number; ad
     ],
   },
   '701': { title: 'Lost include', versions: [{ number: 1, adf: doc(macro('extension', 'include', { '': 'Missing' })) }] },
+  '702': {
+    title: 'Links',
+    versions: [
+      {
+        number: 1,
+        adf: doc(
+          p(link('a', 'https://x.atlassian.net/wiki/x/vAI')),
+          p({ type: 'inlineCard', attrs: { url: 'https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/701' } }),
+          p(link('c', 'https://x.atlassian.net/wiki/spaces/ENG/folder/900?atlOrigin=x')),
+          p(link('d', 'https://x.atlassian.net/wiki/spaces/tech/overview')),
+          p(link('e', 'https://x.atlassian.net/wiki/x/5wM')),
+          p(link('f', 'https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/703')),
+          p(link('g', 'https://x.atlassian.net/wiki/spaces/OPS/whiteboard/5')),
+        ),
+      },
+    ],
+  },
+  '704': {
+    title: 'Mentions',
+    versions: [
+      { number: 1, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1', text: '@ana gómez' } })) },
+      { number: 2, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } }, t(' y '), { type: 'mention', attrs: { id: 'acc1', text: '@Ana Gómez (Unlicensed)' } })) },
+    ],
+  },
   '100': { title: 'Home', versions: [{ number: 1, adf: doc(macro('extension', 'recently-updated', { max: '5' }), macro('extension', 'contributors', { scope: 'descendants', limit: '10' })) }] },
 };
 
@@ -64,6 +90,8 @@ class FakeSophia implements SophiaApi {
   map = new Map<string, string>();
   /** page id → the versions Sophia has now (oldest first). */
   stored = new Map<string, { title: string; body: string }[]>();
+  /** Sophia page ids that are in the trash. */
+  trashed = new Set<string>();
   /** When set, the bodies route answers this. */
   failBodies: Error | null = null;
 
@@ -79,7 +107,7 @@ class FakeSophia implements SophiaApi {
       return answer((query?.sourceIds as string[]).filter((id) => this.map.has(`${type}:${id}`)).map((id) => ({ sourceId: id, entityId: this.map.get(`${type}:${id}`) })));
     }
     let match = /^\/pages\/([^/]+)$/.exec(path);
-    if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '' });
+    if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '', trashedAt: this.trashed.has(match[1]) ? '2026-01-01T00:00:00.000Z' : null });
     match = /^\/pages\/([^/]+)\/versions$/.exec(path);
     if (match) return answer((this.stored.get(match[1]) ?? []).map((v, index) => ({ version: index + 1, title: v.title, author: { id: 'u', displayName: 'U' }, authoredAt: '2020-01-01T00:00:00.000Z', current: false })));
     match = /^\/pages\/([^/]+)\/versions\/(\d+)$/.exec(path);
@@ -135,6 +163,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
       return list([{ id: '910', title: 'Gatekeeper', _links: { webui: '/spaces/OPS/pages/910/Gatekeeper' } }]);
     }
     if (path === '/wiki/api/v2/pages') return list([]);
+    if (path === '/wiki/rest/api/user') return answer(200, { displayName: 'Ana Gómez (Unlicensed)' });
     if (path === '/wiki/api/v2/folders/900') return answer(200, { id: '900', title: 'Docs', parentId: null, parentType: null });
     const match = /^\/wiki\/api\/v2\/pages\/(\d+)(\/versions|\/attachments)?$/.exec(path);
     const page = match ? CONFLUENCE[match[1]] : undefined;
@@ -172,7 +201,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     const port = (confluence.address() as AddressInfo).port;
     const folder = await mkdtemp(join(tmpdir(), 'sophia-mcp-reconvert-'));
     mappingPath = join(folder, 'mapping.json');
-    await writeFile(mappingPath, JSON.stringify({ people: {}, spaces: { ENG: 'ENGX' }, jiraKeys: {} }));
+    await writeFile(mappingPath, JSON.stringify({ people: { acc1: ANA }, spaces: { ENG: 'ENGX' }, jiraKeys: {} }));
     sophiaApi = new FakeSophia();
     const server = new McpServer({ name: 'sophia', version: 'test' });
     registerConfluenceTools(server, new Sophia(sophiaApi, 'https://w.test/sophia'), {
@@ -194,6 +223,7 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     sophiaApi.map.clear();
     sophiaApi.stored.clear();
     sophiaApi.failBodies = null;
+    sophiaApi.trashed.clear();
     seen = [];
   });
 
@@ -266,6 +296,53 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.match(result.text, /page not found: Missing, dropped/);
   });
 
+  it('tiny, editor, folder and space links to imported pages become internal links; the rest keep their URL with a warning', async () => {
+    seed('702', [{ title: 'Links', body: 'old' }]);
+    for (const id of ['700', '701', '900', '100', '703']) sophiaApi.map.set(`confluence_page:${id}`, importId('confluence_page', id));
+    sophiaApi.trashed.add(importId('confluence_page', '703'));
+    const internal = (id: string) => `/sophia/spaces/ENGX/pages/${importId('confluence_page', id)}`;
+    const expected = [
+      `[a](${internal('700')})`,
+      `[Lost include](${internal('701')})`,
+      `[c](${internal('900')})`,
+      `[d](${internal('100')})`,
+      '[e](https://x.atlassian.net/wiki/x/5wM)',
+      '[f](https://x.atlassian.net/wiki/spaces/ENG/pages/edit-v2/703)',
+      '[g](https://x.atlassian.net/wiki/spaces/OPS/whiteboard/5)',
+    ].join('\n\n');
+    const dry = await call({ content_id: '702', dry_run: true });
+    assert.equal(dry.isError, false, dry.text);
+    assert.match(dry.text, /DRY RUN, nothing was written: 1 of 1 version\(s\) would change/);
+    assert.match(dry.text, /tiny link ×1/);
+    assert.match(dry.text, /editor link ×1/);
+    assert.match(dry.text, /tiny link: https:\/\/x\.atlassian\.net\/wiki\/x\/5wM \(page 999 not imported\)/);
+    assert.match(dry.text, /editor link: https:\/\/x\.atlassian\.net\/wiki\/spaces\/ENG\/pages\/edit-v2\/703 \(page 703 not imported\)/);
+    assert.equal(sophiaApi.writes().length, 0);
+    const lookups = sophiaApi.calls.filter((c) => c.path === '/import/map' || /^\/pages\/[^/]+$/.test(c.path));
+    assert.ok(lookups.length > 0, 'the targets were looked up in Sophia');
+    assert.ok(seen.some((s) => s.url.startsWith('/wiki/api/v2/spaces?keys=tech')), 'the space key was looked up in Confluence');
+    const written = await call({ content_id: '702' });
+    assert.equal(written.isError, false, written.text);
+    assert.deepEqual(sophiaApi.writes()[0].body, { versions: [{ title: 'Links', body: expected }] });
+    assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
+  });
+
+  it('mentions keep the names Sophia shows (per version), not the ones Confluence gives today', async () => {
+    seed('704', [{ title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA})` }, { title: 'Mentions', body: `Hola @[Ana G.](user:${ANA}) y @[Ana G.](user:${ANA})` }]);
+    const dry = await call({ content_id: '704', dry_run: true });
+    assert.equal(dry.isError, false, dry.text);
+    assert.match(dry.text, /0 of 2 version\(s\) would change/);
+    sophiaApi.stored.set(importId('confluence_page', '704'), [{ title: 'Mentions', body: 'stale' }, { title: 'Mentions', body: 'stale' }]);
+    const fresh = await call({ content_id: '704' });
+    assert.equal(fresh.isError, false, fresh.text);
+    assert.deepEqual(sophiaApi.writes()[0].body, {
+      versions: [
+        { title: 'Mentions', body: `Hola @[ana gómez](user:${ANA})` },
+        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA}) y @[Ana Gómez (Unlicensed)](user:${ANA})` },
+      ],
+    }, 'bodies that show no name for the person: the Confluence names are used');
+  });
+
   it('a different number of versions is reported and nothing is written', async () => {
     seed('700', [{ title: 'a', body: '1' }, { title: 'b', body: '2' }, { title: 'c', body: '3' }]);
     const result = await call({ content_id: '700' });
@@ -314,5 +391,26 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(result.isError, true);
     assert.match((result.content as { text: string }[])[0].text, /Confluence is not configured/);
     await bare.close();
+  });
+});
+
+describe('keepSophiaMentionNames', () => {
+  const U = '0a0a0a0a-0000-4000-8000-000000000002';
+  const V = '0a0a0a0a-0000-4000-8000-000000000003';
+  const people = { acc1: U, acc2: V };
+
+  it('gives each mapped person the label the bodies show, ids in any case', () => {
+    assert.deepEqual(keepSophiaMentionNames([`hola @[Juan Pérez](user:${U.toUpperCase()}) y @[Eva](user:${V})`], people, ['acc1', 'acc2']), { acc1: 'Juan Pérez', acc2: 'Eva' });
+  });
+
+  it('the most used label wins; on a tie, the newest body', () => {
+    assert.deepEqual(keepSophiaMentionNames([`@[A](user:${U}) @[A](user:${U})`, `@[B](user:${U})`], people, ['acc1']), { acc1: 'A' });
+    assert.deepEqual(keepSophiaMentionNames([`@[Viejo](user:${U})`, `@[Nuevo](user:${U})`], people, ['acc1']), { acc1: 'Nuevo' });
+  });
+
+  it('leaves out people who are not mapped, not asked for or not shown', () => {
+    assert.deepEqual(keepSophiaMentionNames([`@[Juan](user:${U})`], {}, ['acc1']), {});
+    assert.deepEqual(keepSophiaMentionNames([`@[Juan](user:${U})`], people, ['acc2']), {});
+    assert.deepEqual(keepSophiaMentionNames(['sin menciones'], people, ['acc1']), {});
   });
 });
