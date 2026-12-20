@@ -63,8 +63,8 @@ const CONFLUENCE: Record<string, { title: string; versions: { number: number; ad
   '704': {
     title: 'Mentions',
     versions: [
-      { number: 1, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } })) },
-      { number: 2, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } }, t(' y '), { type: 'mention', attrs: { id: 'acc1', text: '@Ana' } })) },
+      { number: 1, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1', text: '@ana gómez' } })) },
+      { number: 2, adf: doc(p(t('Hola '), { type: 'mention', attrs: { id: 'acc1' } }, t(' y '), { type: 'mention', attrs: { id: 'acc1', text: '@Ana Gómez (Unlicensed)' } })) },
     ],
   },
   '100': { title: 'Home', versions: [{ number: 1, adf: doc(macro('extension', 'recently-updated', { max: '5' }), macro('extension', 'contributors', { scope: 'descendants', limit: '10' })) }] },
@@ -327,8 +327,8 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.ok(seen.every((s) => s.method === 'GET'), 'Confluence only ever got GET');
   });
 
-  it('mentions without a name keep the name Sophia shows, not the one Confluence answers today', async () => {
-    seed('704', [{ title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA})` }, { title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA}) y @[Ana](user:${ANA})` }]);
+  it('mentions keep the names Sophia shows (per version), not the ones Confluence gives today', async () => {
+    seed('704', [{ title: 'Mentions', body: `Hola @[Ana Gómez](user:${ANA})` }, { title: 'Mentions', body: `Hola @[Ana G.](user:${ANA}) y @[Ana G.](user:${ANA})` }]);
     const dry = await call({ content_id: '704', dry_run: true });
     assert.equal(dry.isError, false, dry.text);
     assert.match(dry.text, /0 of 2 version\(s\) would change/);
@@ -337,10 +337,10 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
     assert.equal(fresh.isError, false, fresh.text);
     assert.deepEqual(sophiaApi.writes()[0].body, {
       versions: [
-        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA})` },
-        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA}) y @[Ana](user:${ANA})` },
+        { title: 'Mentions', body: `Hola @[ana gómez](user:${ANA})` },
+        { title: 'Mentions', body: `Hola @[Ana Gómez (Unlicensed)](user:${ANA}) y @[Ana Gómez (Unlicensed)](user:${ANA})` },
       ],
-    }, 'a body that shows no name for the person: the Confluence name is used');
+    }, 'bodies that show no name for the person: the Confluence names are used');
   });
 
   it('a different number of versions is reported and nothing is written', async () => {
@@ -396,29 +396,21 @@ describe('import_reconvert_page (fake Confluence + fake Sophia)', () => {
 
 describe('keepSophiaMentionNames', () => {
   const U = '0a0a0a0a-0000-4000-8000-000000000002';
-  const mention = (id: string, text?: string) => ({ type: 'mention', attrs: text === undefined ? { id } : { id, text } });
-  const silent = { type: 'doc', content: [p(mention('acc1'))] };
-  const both = { type: 'doc', content: [p(mention('acc1'), mention('acc1', '@Juan'))] };
+  const V = '0a0a0a0a-0000-4000-8000-000000000003';
+  const people = { acc1: U, acc2: V };
 
-  it('uses the label Sophia shows for a person mentioned without a name', () => {
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'juan pérez' }, [`hola @[Juan Pérez](user:${U})`], { acc1: U }, [silent]), { acc1: 'Juan Pérez' });
-    assert.deepEqual(keepSophiaMentionNames({}, [`@[Juan Pérez](user:${U.toUpperCase()})`], { acc1: U }, [silent]), { acc1: 'Juan Pérez' }, 'no name from Confluence, ids in any case');
+  it('gives each mapped person the label the bodies show, ids in any case', () => {
+    assert.deepEqual(keepSophiaMentionNames([`hola @[Juan Pérez](user:${U.toUpperCase()}) y @[Eva](user:${V})`], people, ['acc1', 'acc2']), { acc1: 'Juan Pérez', acc2: 'Eva' });
   });
 
-  it('leaves out the names of mentions that carry one, unless nothing else is left', () => {
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'X (Unlicensed)' }, [`@[Juan](user:${U}) @[Juan Pérez](user:${U})`], { acc1: U }, [both]), { acc1: 'Juan Pérez' });
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'X (Unlicensed)' }, [`@[Juan](user:${U})`], { acc1: U }, [both]), { acc1: 'Juan' });
+  it('the most used label wins; on a tie, the newest body', () => {
+    assert.deepEqual(keepSophiaMentionNames([`@[A](user:${U}) @[A](user:${U})`, `@[B](user:${U})`], people, ['acc1']), { acc1: 'A' });
+    assert.deepEqual(keepSophiaMentionNames([`@[Viejo](user:${U})`, `@[Nuevo](user:${U})`], people, ['acc1']), { acc1: 'Nuevo' });
   });
 
-  it('keeps the Confluence name when Sophia shows it too; else the most used, newest first on a tie', () => {
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan P' }, [`@[Juan P](user:${U})`, `@[Juan Pérez](user:${U}) @[Juan Pérez](user:${U})`], { acc1: U }, [silent]), { acc1: 'Juan P' });
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Z' }, [`@[Viejo](user:${U})`, `@[Nuevo](user:${U})`], { acc1: U }, [silent]), { acc1: 'Nuevo' });
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Z' }, [`@[A](user:${U}) @[A](user:${U})`, `@[B](user:${U})`], { acc1: U }, [silent]), { acc1: 'A' });
-  });
-
-  it('changes nothing for a person who is not mapped, not shown in Sophia or mentioned only with a name', () => {
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan' }, [`@[Otro](user:${U})`], {}, [silent]), { acc1: 'Juan' });
-    assert.deepEqual(keepSophiaMentionNames({ acc1: 'Juan' }, ['sin menciones'], { acc1: U }, [silent]), { acc1: 'Juan' });
-    assert.deepEqual(keepSophiaMentionNames({}, [`@[Juan Pérez](user:${U})`], { acc1: U }, [{ type: 'doc', content: [p(mention('acc1', '@Juan'))] }]), {});
+  it('leaves out people who are not mapped, not asked for or not shown', () => {
+    assert.deepEqual(keepSophiaMentionNames([`@[Juan](user:${U})`], {}, ['acc1']), {});
+    assert.deepEqual(keepSophiaMentionNames([`@[Juan](user:${U})`], people, ['acc2']), {});
+    assert.deepEqual(keepSophiaMentionNames(['sin menciones'], people, ['acc1']), {});
   });
 });

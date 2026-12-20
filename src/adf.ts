@@ -55,6 +55,12 @@ export interface AdfContext {
   linkedPages?: ReadonlyMap<string, LinkedPage>;
   /** Confluence space key → id of the space homepage, for links to a space (/wiki/spaces/KEY and /wiki/spaces/KEY/overview). */
   spaceHomes?: ReadonlyMap<string, string>;
+  /**
+   * accountId → the name a mention of that person shows, winning over the text of the mention and over names. A
+   * reconversion passes the names the Sophia bodies already show: Confluence fills the text of a mention with the current
+   * name of the account when it exports a page, so it may differ from the one the import wrote (for example "Name (Unlicensed)").
+   */
+  keepNames?: Readonly<Record<string, string>>;
 }
 
 /** A Confluence page or folder that is imported into Sophia. */
@@ -1355,7 +1361,7 @@ class Renderer {
 
   private mention(attrs: Record<string, unknown>): string {
     const id = typeof attrs.id === 'string' ? attrs.id : '';
-    const shown = String(attrs.text ?? '').replace(/^@/, '').trim() || this.ctx.names?.[id] || '';
+    const shown = this.ctx.keepNames?.[id] || String(attrs.text ?? '').replace(/^@/, '').trim() || this.ctx.names?.[id] || '';
     const userId = this.ctx.people[id];
     // A mapped person is never dropped: without any name the token says "user".
     const label = tokenLabel(shown) || (userId ? 'user' : '');
@@ -1456,28 +1462,6 @@ export function adfIncludeTargets(doc: unknown): Set<string> {
   };
   visit(parseAdf(doc) ?? undefined, 0);
   return found;
-}
-
-/**
- * The names the mentions that DO carry one give each accountId, as the converter writes them in the token label
- * (the leading @ and the characters a label cannot hold removed).
- */
-export function adfMentionTexts(doc: unknown): Map<string, Set<string>> {
-  const texts = new Map<string, Set<string>>();
-  const walk = (node: AdfNode | null | undefined, depth: number) => {
-    if (!node || typeof node !== 'object' || depth > 500) return;
-    if (node.type === 'mention' && typeof node.attrs?.id === 'string') {
-      const label = tokenLabel(String(node.attrs.text ?? '').replace(/^@/, '').trim());
-      if (label) {
-        const set = texts.get(node.attrs.id) ?? new Set<string>();
-        set.add(label);
-        texts.set(node.attrs.id, set);
-      }
-    }
-    for (const child of node.content ?? []) walk(child, depth + 1);
-  };
-  walk(parseAdf(doc), 0);
-  return texts;
 }
 
 /** Every accountId mentioned in an ADF document (the people the import must be able to map); onlyWithoutText keeps those whose mention carries no name. */

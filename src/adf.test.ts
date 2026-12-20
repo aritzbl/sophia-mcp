@@ -488,3 +488,13 @@ describe('ADF links that only name an id: tiny, editor, folder and space links',
     assert.deepEqual([...ids].sort(), ['77', '98408']);
   });
 });
+
+describe('ADF mentions with keepNames', () => {
+  const mention = (attrs: Record<string, unknown>) => ({ type: 'mention', attrs });
+  it('a kept name wins over the text of the mention and over the fetched name; other people are as before', () => {
+    const keepNames = { acc1: 'Juan Pérez' };
+    assert.equal(text([p(mention({ id: 'acc1', text: '@Juan Pérez (Unlicensed)' }))], { keepNames }), `@[Juan Pérez](user:${USER})`);
+    assert.equal(text([p(mention({ id: 'acc1' }))], { keepNames, names: { acc1: 'juan pérez' } }), `@[Juan Pérez](user:${USER})`);
+    assert.equal(text([p(mention({ id: 'acc1', text: '@Juan' }))], { keepNames: { other: 'X' } }), `@[Juan](user:${USER})`);
+  });
+});
