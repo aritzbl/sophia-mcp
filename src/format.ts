@@ -32,7 +32,7 @@ export function when(iso: string | null | undefined): string {
 export function spaceLine(space: Space): string {
   const archived = space.archivedAt ? ' · ARCHIVED' : '';
   if (space.locked) {
-    return `${space.key} · ${space.name} · PROTECTED · LOCKED: only the name is visible; the content needs the user to unlock it with the space password in the browser${archived}`;
+    return `${space.key} · ${space.name} · PROTECTED · LOCKED: only the name is visible; the content needs the user to unlock it in the browser with a code sent to their email${archived}`;
   }
   const role = space.myRole ? `your role: ${space.myRole}` : 'not a member';
   const protectedMark = space.protected ? ' · PROTECTED · unlocked' : '';

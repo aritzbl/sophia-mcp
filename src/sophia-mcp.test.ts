@@ -88,14 +88,15 @@ describe('Version chunks', () => {
 
 describe('Protected spaces', () => {
   const url = 'https://w.test/spaces/ENG/unlock?token=abc';
-  it('SPACE_LOCKED with a link: gives the exact link, never asks for the password, says it lasts an hour', () => {
+  it('SPACE_LOCKED with a link: gives the exact link, never asks for the code, says it lasts an hour', () => {
     const message = describeError(new SophiaApiError(403, 'locked', 'SPACE_LOCKED', { spaceKey: 'ENG', unlockUrl: url }));
     assert.ok(message.includes(url));
     assert.match(message, /ENG/);
-    assert.match(message, /type the space password THERE \(never in this chat/);
+    assert.match(message, /arrives in their email THERE \(never in this chat/);
     assert.match(message, /about an hour/);
     assert.match(message, /confirms/);
-    assert.match(message, /never ask them for the password/);
+    assert.match(message, /never ask them for the code/);
+    assert.ok(!/password/i.test(message));
   });
 
   it('SPACE_LOCKED without a link and mcp_disabled: owners do not allow MCP, no retry', () => {
@@ -108,9 +109,15 @@ describe('Protected spaces', () => {
 
   it('explains the other protected-space codes', () => {
     assert.match(describeError(new SophiaApiError(409, 'x', 'SPACE_MCP_ACCESS_DISABLED')), /Permitir acceso por MCP/);
-    const wrong = describeError(new SophiaApiError(400, 'x', 'SPACE_PASSWORD_INCORRECT', { attemptsLeft: 2 }));
+    const wrong = describeError(new SophiaApiError(400, 'x', 'SPACE_UNLOCK_CODE_INCORRECT', { attemptsLeft: 2 }));
     assert.match(wrong, /2 attempt\(s\) left/);
-    assert.match(wrong, /do not ask for the password/);
+    assert.match(wrong, /do not ask for it/);
+    assert.match(describeError(new SophiaApiError(400, 'x', 'SPACE_UNLOCK_CODE_EXPIRED')), /new code/);
+    assert.match(describeError(new SophiaApiError(429, 'x', 'SPACE_UNLOCK_CODE_TOO_SOON', { seconds: 40 })), /40 second/);
+    const membersOnly = describeError(new SophiaApiError(403, 'x', 'SPACE_MEMBERS_ONLY', { spaceKey: 'HR' }));
+    assert.match(membersOnly, /HR/);
+    assert.match(membersOnly, /only its members/);
+    assert.match(describeError(new SophiaApiError(409, 'x', 'SPACE_HAS_ACTIVE_OWNER')), /active owner/);
     assert.match(describeError(new SophiaApiError(429, 'x', 'SPACE_UNLOCK_TOO_MANY_ATTEMPTS', { minutes: 15 })), /15 minute/);
     assert.match(describeError(new SophiaApiError(403, 'x', 'SPACE_NOT_OWNER')), /only the owners/);
   });

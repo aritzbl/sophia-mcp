@@ -111,7 +111,7 @@ Answers are short, one line per item, and cut at 20,000 characters (a page body 
 
 ## Protected spaces
 
-A space can be protected with a password. Every token needs a live unlock for it, otherwise Sophia answers `SPACE_LOCKED`. This server never asks for or sends the password: the error carries a link, the user opens it in the browser, types the password there, and the token stays unlocked for about an hour. Then the call is retried.
+A space can be protected. Only its members can open it, and every token needs a live unlock for it, otherwise Sophia answers `SPACE_LOCKED` (or `SPACE_MEMBERS_ONLY` when the token owner is not a member). This server never asks for or sends the unlock code: the error carries a link, the user opens it in the browser, asks for a code, types the code that arrives in their email there, and the token stays unlocked for about an hour. Then the call is retried.
 
 - `list_spaces` marks protected spaces `PROTECTED` and locked ones `LOCKED`, showing only their name.
 - Search, recent pages, related pages and labels silently leave out spaces the token has not unlocked.

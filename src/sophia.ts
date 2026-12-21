@@ -37,7 +37,7 @@ export interface Space {
   myRole: string | null;
   /** null while the space is locked. */
   memberCount: number | null;
-  /** The space has a password. */
+  /** The space is protected: members unlock it with a code sent by email. */
   protected?: boolean;
   /** Protected and not unlocked by this token: only the name is shown. */
   locked?: boolean;

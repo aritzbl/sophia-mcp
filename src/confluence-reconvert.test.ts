@@ -110,7 +110,7 @@ class FakeSophia implements SophiaApi {
     }
     let match = /^\/pages\/([^/]+)$/.exec(path);
     if (match && this.locked.has(match[1])) {
-      throw new SophiaApiError(403, 'The space ENGX is protected with a password and is locked', 'SPACE_LOCKED', { spaceKey: 'ENGX', unlockUrl: 'https://w.test/spaces/ENGX/unlock?token=t' });
+      throw new SophiaApiError(403, 'The space ENGX is protected and is locked', 'SPACE_LOCKED', { spaceKey: 'ENGX', unlockUrl: 'https://w.test/spaces/ENGX/unlock?token=t' });
     }
     if (match) return answer({ id: match[1], version: this.stored.get(match[1])?.length ?? 0, space: { id: 's', key: 'ENGX', name: 'Eng' }, title: 'x', body: '', trashedAt: this.trashed.has(match[1]) ? '2026-01-01T00:00:00.000Z' : null });
     match = /^\/pages\/([^/]+)\/versions$/.exec(path);
