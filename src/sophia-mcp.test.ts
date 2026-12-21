@@ -114,6 +114,9 @@ describe('Protected spaces', () => {
     assert.match(wrong, /do not ask for it/);
     assert.match(describeError(new SophiaApiError(400, 'x', 'SPACE_UNLOCK_CODE_EXPIRED')), /new code/);
     assert.match(describeError(new SophiaApiError(429, 'x', 'SPACE_UNLOCK_CODE_TOO_SOON', { seconds: 40 })), /40 second/);
+    const notAllowed = describeError(new SophiaApiError(403, 'x', 'API_TOKEN_SPACE_NOT_ALLOWED', { spaceKey: 'FIN' }));
+    assert.match(notAllowed, /limited to some spaces and FIN/);
+    assert.match(notAllowed, /Conectar con IA/);
     const membersOnly = describeError(new SophiaApiError(403, 'x', 'SPACE_MEMBERS_ONLY', { spaceKey: 'HR' }));
     assert.match(membersOnly, /HR/);
     assert.match(membersOnly, /only its members/);
