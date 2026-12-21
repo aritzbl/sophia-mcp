@@ -118,6 +118,10 @@ A space can be protected. Only its members can open it, and every token needs a 
 - If the owners turned off "Permitir acceso por MCP" for a space, there is no link: an owner has to turn it on.
 - During a Confluence import, a link whose target is in a locked space keeps its Confluence URL, with the warning `link target in a locked space`. Importing into a locked space fails with `SPACE_LOCKED`.
 
+## Tokens limited to some spaces
+
+When creating a token in "Conectar con IA", the user can pick "All my spaces" or "Only these spaces". A token limited to some spaces answers `API_TOKEN_SPACE_NOT_ALLOWED` in any other space, `list_spaces` shows only its spaces, and search, recent pages, related pages and labels leave the others out. The token owner's membership and the unlock of protected spaces still apply; protected spaces with MCP access turned off cannot be picked. The spaces of a token cannot be changed: create another token.
+
 ## Archiving pages
 
 New in 0.5.0. An archived page is **read-only**: it cannot be edited, restored to an older version, moved,

@@ -106,6 +106,10 @@ export function describeError(error: unknown): string {
       const key = typeof error.params.spaceKey === 'string' ? error.params.spaceKey : 'this space';
       return `The space ${key} is protected and only its members can open it (403); being a global admin does not count. Do not retry. Tell the user to ask an owner of the space to add them as a member.`;
     }
+    case 'API_TOKEN_SPACE_NOT_ALLOWED': {
+      const key = typeof error.params.spaceKey === 'string' ? error.params.spaceKey : 'this space';
+      return `This token is limited to some spaces and ${key} is not one of them (403). Do not retry, and do not look for the same content through search: it leaves those spaces out too. Tell the user: to reach ${key} through the AI they must create a token that includes it in Sophia ("Conectar con IA" in the sidebar); the spaces of a token cannot be changed after it is created.`;
+    }
     case 'SPACE_MCP_ACCESS_DISABLED':
       return 'The owners of this protected space do not allow MCP access to it (409), so a token cannot unlock it. Do not retry. An owner can turn on "Permitir acceso por MCP" in the space settings (Protección).';
     case 'SPACE_UNLOCK_CODE_INCORRECT': {
