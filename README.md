@@ -109,6 +109,15 @@ Read tools are marked `readOnlyHint`; write tools `destructiveHint: false`. Only
 Answers are short, one line per item, and cut at 20,000 characters (a page body is read in slices of
 `max_chars`, and the answer says when it is cut so a partial body is never saved).
 
+## Protected spaces
+
+A space can be protected. Only its members can open it, and every token needs a live unlock for it, otherwise Sophia answers `SPACE_LOCKED` (or `SPACE_MEMBERS_ONLY` when the token owner is not a member). This server never asks for or sends the unlock code: the error carries a link, the user opens it in the browser, asks for a code, types the code that arrives in their email there, and the token stays unlocked for about an hour. Then the call is retried.
+
+- `list_spaces` marks protected spaces `PROTECTED` and locked ones `LOCKED`, showing only their name.
+- Search, recent pages, related pages and labels silently leave out spaces the token has not unlocked.
+- If the owners turned off "Permitir acceso por MCP" for a space, there is no link: an owner has to turn it on.
+- During a Confluence import, a link whose target is in a locked space keeps its Confluence URL, with the warning `link target in a locked space`. Importing into a locked space fails with `SPACE_LOCKED`.
+
 ## Archiving pages
 
 New in 0.5.0. An archived page is **read-only**: it cannot be edited, restored to an older version, moved,

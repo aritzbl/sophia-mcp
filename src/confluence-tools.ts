@@ -237,6 +237,10 @@ async function resolveLinkedPages(
       linkedPages.set(row.sourceId, { href: pagePath(page.space.key, page.id), title: page.title });
     } catch (error) {
       if (error instanceof SophiaApiError && error.status === 404) return;
+      if (error instanceof SophiaApiError && error.code === 'SPACE_LOCKED') {
+        warnings.add(`link target in a locked space: ${row.sourceId} (the link keeps its Confluence URL; unlock that space and convert the page again to link it)`);
+        return;
+      }
       warnings.add(`link target unreadable: ${row.sourceId} (${describeError(error).slice(0, 80)})`);
     }
   });

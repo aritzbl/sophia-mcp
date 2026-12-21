@@ -35,7 +35,16 @@ export interface Space {
   kanbioProjectId?: string | null;
   archivedAt: string | null;
   myRole: string | null;
-  memberCount: number;
+  /** null while the space is locked. */
+  memberCount: number | null;
+  /** The space is protected: members unlock it with a code sent by email. */
+  protected?: boolean;
+  /** Protected and not unlocked by this token: only the name is shown. */
+  locked?: boolean;
+  /** Whether tokens may unlock it (only when protected). */
+  mcpAccessAllowed?: boolean;
+  /** When the current unlock ends (null when none). */
+  unlockExpiresAt?: string | null;
 }
 
 export interface TreeNode {
