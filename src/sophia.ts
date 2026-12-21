@@ -244,6 +244,11 @@ export class Sophia {
     return this.api.post<Page>(`/pages/${enc(id)}/archive`, { withChildren });
   }
 
+  /** Moves a page (and its subtree) inside its space or, with spaceKey, to another space. Position past the last sibling puts it last. */
+  movePage(id: string, body: { parentPageId: string | null; position: number; spaceKey?: string }) {
+    return this.api.post<Page>(`/pages/${enc(id)}/move`, body);
+  }
+
   /** Unarchives a page (editor role), with its archived descendants or alone. */
   unarchivePage(id: string, withChildren: boolean) {
     return this.api.post<Page>(`/pages/${enc(id)}/unarchive`, { withChildren });

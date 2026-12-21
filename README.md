@@ -83,6 +83,7 @@ Spaces are identified by key (`ENG`), pages by uuid.
 | `create_page` | New page at the root or under a parent | `pages:write` |
 | `update_page` | New version; needs the version you read, a 409 explains how to re-read and merge | `pages:write` |
 | `set_page_labels` | Replace the labels of a page (names are normalized: lowercase, `a-z 0-9 . _ -`, up to 50) | `pages:write` |
+| `move_page` | Move a page and its subpages inside its space or to another space (`space_key`); editor in both, owner to leave a protected space | `pages:write` |
 | `archive_page` | Archive a page (read-only), with its descendants or alone (its children move up one level) | `pages:write` |
 | `unarchive_page` | Bring an archived page back, with its archived descendants or alone | `pages:write` |
 | `list_archived_pages` | The archived pages of a space: title, id, parent, who and when | `pages:read` |
@@ -136,6 +137,10 @@ an `Archived <date> by <person> (read-only)` line.
 - `list_archived_pages { space_key }`: title, id, parent, who archived it and when, newest first.
 
 Archiving and unarchiving need the space editor role (and a `pages:write` token); the list needs `pages:read`.
+
+## Moving pages
+
+`move_page { page_id, parent_page_id, position?, space_key? }` moves a page with all its subpages. `parent_page_id` is the new parent (`null` = root of the target space); `position` counts from 0 among the new siblings and defaults to last. Without `space_key` the page stays in its space; with another space's key the whole subtree moves there under `parent_page_id` (a page of the target space, or `null` for its root). Links keep working, since they use the page id. It needs the editor role in both spaces and a `pages:write` token; leaving a protected space also requires being an owner of it (`PAGE_MOVE_PROTECTED_SOURCE`). `PAGE_MOVE_TARGET_SPACE_INVALID` means the target space or parent is not valid.
 
 ## Sophia Markdown
 
