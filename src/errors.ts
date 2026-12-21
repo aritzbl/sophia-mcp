@@ -87,6 +87,10 @@ export function describeError(error: unknown): string {
       return 'The space is archived (409): it is read-only. A space admin has to unarchive it.';
     case 'PAGE_ARCHIVED':
       return 'The page, or its parent, is archived (409): it is read-only. Unarchive it first with unarchive_page.';
+    case 'PAGE_MOVE_TARGET_SPACE_INVALID':
+      return `The page cannot go to that space (400): ${message}. Check space_key (list_spaces) and that parent_page_id, if given, is a page of THAT space (or null for its root); the space must not be archived and you need editor role in it.`;
+    case 'PAGE_MOVE_PROTECTED_SOURCE':
+      return 'Permission denied (403): moving a page out of a protected space requires being an owner of that space. Do not retry; ask an owner of the space to move it or to make you one.';
     case 'PAGE_NOT_ARCHIVED':
       return 'The page is not archived (409): there is nothing to unarchive.';
     case 'PAGE_IN_TRASH':

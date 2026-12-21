@@ -313,6 +313,7 @@ class FakeApi implements SophiaApi {
     const answer = (value: unknown) => value as never;
     if (path === '/spaces/ENG/pages') return answer(page({ version: 1, title: body.title }));
     if (path === `/pages/${P1}/archive`) return answer(page({ archived: { at: '2026-12-16T12:00:00.000Z', by: person(U1, 'Ana Perez') } }));
+    if (path === `/pages/${P1}/move`) return answer(page({ space: { key: (body.spaceKey as string | undefined) ?? 'ENG', name: 'Target' } }));
     if (path === `/pages/${P1}/unarchive`) return answer(page({ archived: null }));
     if (path === `/pages/${P1}/comments`) return answer({ id: 'c9', createdAt: '2026-11-03T10:00:00Z' });
     if (path === `/pages/${P1}/attachments`)
@@ -396,7 +397,7 @@ describe('Tools, through an MCP client, with a fake API', () => {
       'add_comment', 'archive_page', 'create_page', 'get_page', 'get_page_tree', 'import_add_member', 'import_attachment',
       'import_check_page', 'import_comment', 'import_create_space', 'import_ensure_user', 'import_find_users',
       'import_ids', 'import_lookup', 'import_page', 'import_page_versions', 'import_purge_page', 'list_archived_pages', 'list_attachments', 'list_comments',
-      'list_spaces', 'recent_pages', 'search_pages', 'set_page_labels', 'unarchive_page', 'update_page', 'upload_attachment', 'whoami',
+      'list_spaces', 'move_page', 'recent_pages', 'search_pages', 'set_page_labels', 'unarchive_page', 'update_page', 'upload_attachment', 'whoami',
     ]);
     for (const tool of tools) assert.ok((tool.description ?? '').length > 40, tool.name);
     const text = (name: string) => tools.find((t) => t.name === name)?.description ?? '';
@@ -555,6 +556,44 @@ describe('Tools, through an MCP client, with a fake API', () => {
     assert.deepEqual(api.writes()[1].body, { withChildren: false });
     const bad = await call('archive_page', { page_id: 'nope' });
     assert.equal(bad.isError, true);
+  });
+
+  it('move_page sends parentPageId, a last-by-default position and spaceKey only when given', async () => {
+    const same = await call('move_page', { page_id: P1, parent_page_id: P2 });
+    assert.deepEqual(api.writes()[0], { method: 'POST', path: `/pages/${P1}/move`, body: { parentPageId: P2, position: 1_000_000 } });
+    assert.ok(!('spaceKey' in (api.writes()[0].body as object)));
+    assert.match(same.text, /^Moved Runbook \(/);
+    assert.match(same.text, new RegExp(`Now under ${P2} in ENG`));
+    const across = await call('move_page', { page_id: P1, parent_page_id: null, position: 2, space_key: 'OPS' });
+    assert.deepEqual(api.writes()[1].body, { parentPageId: null, position: 2, spaceKey: 'OPS' });
+    assert.match(across.text, /space OPS/);
+    assert.match(across.text, /Now at the root of OPS\. Its subpages moved with it\./);
+    const zero = await call('move_page', { page_id: P1, parent_page_id: null, position: 0 });
+    assert.equal((api.writes()[2].body as { position: number }).position, 0);
+    assert.ok(!zero.isError);
+    for (const bad of [{ page_id: 'nope', parent_page_id: null }, { page_id: P1 }, { page_id: P1, parent_page_id: null, position: -1 }]) {
+      assert.equal((await call('move_page', bad)).isError, true);
+    }
+  });
+
+  it('move_page explains subpages, both spaces and protected spaces, and maps its errors', async () => {
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === 'move_page')?.description ?? '';
+    assert.match(description, /subpages move along/);
+    assert.match(description, /editor role in BOTH spaces/);
+    assert.match(description, /links to the page keep working/);
+    assert.match(description, /owner of that space/);
+    api.failWith = new SophiaApiError(400, 'bad space', 'PAGE_MOVE_TARGET_SPACE_INVALID');
+    const invalid = await call('move_page', { page_id: P1, parent_page_id: null, space_key: 'OPS' });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.text, /cannot go to that space \(400\)/);
+    api.failWith = new SophiaApiError(403, 'owner', 'PAGE_MOVE_PROTECTED_SOURCE');
+    const protectedSource = await call('move_page', { page_id: P1, parent_page_id: null, space_key: 'OPS' });
+    assert.match(protectedSource.text, /requires being an owner of that space/);
+    api.failWith = new SophiaApiError(409, 'archived', 'PAGE_ARCHIVED');
+    assert.match((await call('move_page', { page_id: P1, parent_page_id: null })).text, /Unarchive it first/);
+    api.failWith = new SophiaApiError(409, 'trash', 'PAGE_IN_TRASH');
+    assert.match((await call('move_page', { page_id: P1, parent_page_id: null })).text, /in the trash/);
   });
 
   it('the archive tools describe read-only pages and the one-level-up behavior', async () => {

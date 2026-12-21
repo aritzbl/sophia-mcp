@@ -33,6 +33,8 @@ import type { Page } from './sophia.js';
 
 const DEFAULT_BODY_CHARS = 30_000;
 const MAX_BODY_CHARS = 100_000;
+/** An index past the last sibling: the API clamps it, so the page goes last. */
+const LAST_POSITION = 1_000_000;
 
 /** The settings the tools need besides the API. */
 export type ToolConfig = Pick<SophiaConfig, 'maxFileBytes' | 'atlassian'> & {
@@ -316,6 +318,31 @@ export function registerTools(server: McpServer, sophia: Sophia, config: ToolCon
         const page = await sophia.archivePage(input.page_id, input.with_children);
         const by = page.archived ? `\nArchived ${when(page.archived.at)} UTC by ${page.archived.by.displayName} (read-only)` : '';
         return `Archived ${pageSummary(sophia, page)}${by}\n${input.with_children ? 'Its live descendants were archived with it.' : 'Its live children moved up one level.'}`;
+      }),
+  );
+
+  server.registerTool(
+    'move_page',
+    {
+      title: 'Move a page',
+      description:
+        'Move a page to another place in its space, or to another space (needs editor role; the token needs pages:write). Its subpages move along with it, and links to the page keep working (they use its id). parent_page_id is the new parent page, or null for the root of the target space. position is the place among the new siblings, counting from 0; omit it to put the page last. Without space_key the page stays in its space. With space_key of ANOTHER space, the page and its whole subtree move there under parent_page_id (a page of the target space, or null for its root); you need editor role in BOTH spaces, and moving a page out of a protected space also requires being an owner of that space. An archived page, or one in the trash, cannot be moved. A page cannot go under itself or under one of its own subpages.',
+      inputSchema: {
+        page_id: pageIdSchema,
+        parent_page_id: z.uuid().nullable().describe('The new parent page, or null for the root of the target space.'),
+        position: z.number().int().min(0).optional().describe('Place among the new siblings, from 0. Omit to put the page last.'),
+        space_key: spaceKeySchema.optional().describe('Key of ANOTHER space to move the page and all its subpages to. Omit to stay in the same space.'),
+      },
+      annotations: { ...WRITE, idempotentHint: false },
+    },
+    (input) =>
+      run(async () => {
+        const page = await sophia.movePage(input.page_id, {
+          parentPageId: input.parent_page_id,
+          position: input.position ?? LAST_POSITION,
+          ...(input.space_key !== undefined ? { spaceKey: input.space_key } : {}),
+        });
+        return `Moved ${pageSummary(sophia, page)}\n${input.parent_page_id === null ? `Now at the root of ${page.space.key}.` : `Now under ${input.parent_page_id} in ${page.space.key}.`} Its subpages moved with it.`;
       }),
   );
 
